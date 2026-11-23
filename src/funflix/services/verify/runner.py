@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import threading
 import time
 import uuid
@@ -80,6 +81,15 @@ _RECOVERY_FACTOR = 0.99
 #: 16 秒一次，已远低于任何合理配额，再慢只能说明问题不在频次。
 _MAX_INTERVAL_FACTOR = 16.0
 
+#: 同一网盘连续触发这么多次限流后打开熔断器，冷却期内直接短路不再发请求。
+_DEFAULT_CIRCUIT_THRESHOLD = 5
+
+#: 熔断器打开后的冷却时长（秒）。
+_DEFAULT_CIRCUIT_COOLDOWN = 60.0
+
+#: 请求间隔正向随机抖动上限比例（0~15%），打散固定节拍避免被行为风控识别。
+_DEFAULT_JITTER = 0.15
+
 
 def _interval_table(
     rate_per_second: float, overrides: dict[Provider, float] | None
@@ -130,12 +140,21 @@ class _IntervalTable:
     """
 
     def __init__(
-        self, rate_per_second: float, overrides: dict[Provider, float] | None = None
+        self,
+        rate_per_second: float,
+        overrides: dict[Provider, float] | None = None,
+        *,
+        circuit_threshold: int = _DEFAULT_CIRCUIT_THRESHOLD,
+        circuit_cooldown: float = _DEFAULT_CIRCUIT_COOLDOWN,
     ) -> None:
         """按"全局速率 + 按网盘覆盖"建表，参数含义同 `_interval_table`。"""
         self._default, self._base = _interval_table(rate_per_second, overrides)
         self._lock = threading.Lock()
         self._factors: dict[Provider, float] = {}
+        self._circuit_threshold = circuit_threshold
+        self._circuit_cooldown = circuit_cooldown
+        self._consecutive_rl: dict[Provider, int] = {}
+        self._open_until: dict[Provider, float] = {}
 
     def base_interval_for(self, provider: Provider) -> float:
         """该网盘的基准间隔（不含自适应系数），0 表示不限流。"""
@@ -152,31 +171,91 @@ class _IntervalTable:
             return base * self._factors.get(provider, 1.0)
 
     def on_rate_limited(self, provider: Provider) -> None:
-        """该网盘回了限流：拉长间隔。"""
-        self._scale(provider, _PENALTY_FACTOR)
+        """该网盘回了限流：拉长间隔，连续命中阈值时打开该网盘熔断器。"""
+        if self.base_interval_for(provider) <= 0:
+            return
+        opened = False
+        with self._lock:
+            current = self._factors.get(provider, 1.0)
+            self._factors[provider] = min(max(current * _PENALTY_FACTOR, 1.0), _MAX_INTERVAL_FACTOR)
+            streak = self._consecutive_rl.get(provider, 0) + 1
+            self._consecutive_rl[provider] = streak
+            if self._circuit_threshold > 0 and streak >= self._circuit_threshold:
+                self._open_until[provider] = time.monotonic() + self._circuit_cooldown
+                self._consecutive_rl[provider] = 0
+                opened = True
+        if opened:
+            logger.warning(
+                f"网盘 {provider.value} 连续限流 {self._circuit_threshold} 次，"
+                f"触发熔断冷却 {self._circuit_cooldown:.0f}s"
+            )
 
     def on_conclusive(self, provider: Provider) -> None:
-        """该网盘给出了明确结论（valid / invalid / need_password）：往回收一点。
+        """该网盘给出了明确结论（valid / invalid / need_password）：往回收一点并复位熔断计数。
 
         只认明确结论，**不认 `ERROR`**。连接超时两边都不能证明：既不说明我们
         打太快（网络抖动长一个样），也不说明这个节奏是对的。两边都不投票，
         比猜一边稳 —— 上一轮线上 263 条 error 全是 `ConnectTimeout`，当成限流
         会把阿里无谓地摁到底，当成成功又会在真被硬封时越打越快。
         """
-        self._scale(provider, _RECOVERY_FACTOR)
-
-    def _scale(self, provider: Provider, factor: float) -> None:
         if self.base_interval_for(provider) <= 0:
             return
         with self._lock:
+            self._consecutive_rl.pop(provider, None)
+            self._open_until.pop(provider, None)
             current = self._factors.get(provider, 1.0)
-            # 下夹到 1.0：基准值来自实测表，自适应只负责往慢的方向走。
-            self._factors[provider] = min(max(current * factor, 1.0), _MAX_INTERVAL_FACTOR)
+            self._factors[provider] = min(
+                max(current * _RECOVERY_FACTOR, 1.0), _MAX_INTERVAL_FACTOR
+            )
+
+    def circuit_remaining(self, provider: Provider) -> float:
+        """该网盘熔断器还剩多少冷却秒数；0 表示未熔断或已进入半开探测期。"""
+        if self.base_interval_for(provider) <= 0:
+            return 0.0
+        with self._lock:
+            until = self._open_until.get(provider)
+            if until is None:
+                return 0.0
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                self._open_until.pop(provider, None)
+                return 0.0
+            return remaining
+
+    def is_circuit_open(self, provider: Provider) -> bool:
+        """该网盘当前是否处于熔断冷却期。"""
+        return self.circuit_remaining(provider) > 0.0
 
     def factors(self) -> dict[Provider, float]:
         """各网盘当前的放大系数快照，给收尾日志用（1.0 的不收录）。"""
         with self._lock:
             return {p: f for p, f in self._factors.items() if f > 1.0}
+
+    def status_snapshot(
+        self, providers: list[Provider] | None = None
+    ) -> dict[str, dict[str, float]]:
+        """返回各网盘当前自适应限流系数、实际间隔与熔断剩余冷却秒数快照。"""
+        now = time.monotonic()
+        with self._lock:
+            targets = set(providers or [])
+            targets.update(self._base.keys())
+            targets.update(self._factors.keys())
+            targets.update(self._open_until.keys())
+            snapshot: dict[str, dict[str, float]] = {}
+            for provider in sorted(targets, key=lambda p: p.value):
+                base = self.base_interval_for(provider)
+                factor = self._factors.get(provider, 1.0) if base > 0 else 1.0
+                until = self._open_until.get(provider)
+                remaining = max(0.0, until - now) if (until is not None and base > 0) else 0.0
+                if until is not None and remaining <= 0:
+                    self._open_until.pop(provider, None)
+                snapshot[provider.value] = {
+                    "base_interval": round(base, 3),
+                    "current_interval": round(base * factor, 3),
+                    "factor": round(factor, 2),
+                    "circuit_remaining": round(remaining, 1),
+                }
+            return snapshot
 
 
 class RateLimiter:
@@ -196,6 +275,7 @@ class RateLimiter:
         rate_per_second: float = 1.0,
         *,
         overrides: dict[Provider, float] | None = None,
+        jitter: float = _DEFAULT_JITTER,
     ) -> None:
         """初始化限流器。
 
@@ -203,8 +283,10 @@ class RateLimiter:
             rate_per_second: 每个网盘每秒允许的最大请求数；小于等于 0 时
                 不限流。
             overrides: 按网盘覆盖的速率，默认取 `PROVIDER_RATE_LIMITS`。
+            jitter: 正向随机抖动上限比例，默认 0.15（在基准间隔上额外叠加 0%~15%）。
         """
         self.intervals = _IntervalTable(rate_per_second, overrides)
+        self._jitter = max(0.0, jitter)
         self._locks: dict[Provider, asyncio.Lock] = {}
         self._last: dict[Provider, float] = {}
 
@@ -228,9 +310,12 @@ class RateLimiter:
         async with lock:
             loop = asyncio.get_running_loop()
             now = loop.time()
+            target = (
+                interval * (1.0 + random.uniform(0.0, self._jitter)) if self._jitter else interval
+            )
             elapsed = now - self._last.get(provider, 0.0)
-            if elapsed < interval:
-                await asyncio.sleep(interval - elapsed)
+            if elapsed < target:
+                await asyncio.sleep(target - elapsed)
             self._last[provider] = asyncio.get_running_loop().time()
 
 
@@ -252,6 +337,7 @@ class BlockingRateLimiter:
         rate_per_second: float = 1.0,
         *,
         overrides: dict[Provider, float] | None = None,
+        jitter: float = _DEFAULT_JITTER,
     ) -> None:
         """初始化限流器。
 
@@ -259,8 +345,10 @@ class BlockingRateLimiter:
             rate_per_second: 每个网盘每秒允许的最大请求数；小于等于 0 时
                 不限流。
             overrides: 按网盘覆盖的速率，默认取 `PROVIDER_RATE_LIMITS`。
+            jitter: 正向随机抖动上限比例，默认 0.15（在基准间隔上额外叠加 0%~15%）。
         """
         self.intervals = _IntervalTable(rate_per_second, overrides)
+        self._jitter = max(0.0, jitter)
         self._dict_lock = threading.Lock()
         self._locks: dict[Provider, threading.Lock] = {}
         self._last: dict[Provider, float] = {}
@@ -291,9 +379,12 @@ class BlockingRateLimiter:
             return
         with self._lock_for(provider):
             now = time.monotonic()
+            target = (
+                interval * (1.0 + random.uniform(0.0, self._jitter)) if self._jitter else interval
+            )
             elapsed = now - self._last.get(provider, 0.0)
-            if elapsed < interval:
-                time.sleep(interval - elapsed)
+            if elapsed < target:
+                time.sleep(target - elapsed)
             self._last[provider] = time.monotonic()
 
     def wait_time(self, provider: Provider) -> float:
@@ -316,8 +407,10 @@ class BlockingRateLimiter:
         interval = self._interval_for(provider)
         if interval <= 0:
             return 0.0
+        circuit_wait = self.intervals.circuit_remaining(provider)
         with self._lock_for(provider):
-            return max(0.0, interval - (time.monotonic() - self._last.get(provider, 0.0)))
+            cooldown = max(0.0, interval - (time.monotonic() - self._last.get(provider, 0.0)))
+        return max(cooldown, circuit_wait)
 
     def try_acquire(self, provider: Provider) -> bool:
         """`acquire` 的非阻塞版：令牌就绪就消费掉并返回 True，否则立刻返回 False。
@@ -338,6 +431,8 @@ class BlockingRateLimiter:
         interval = self._interval_for(provider)
         if interval <= 0:
             return True
+        if self.intervals.is_circuit_open(provider):
+            return False
         with self._lock_for(provider):
             now = time.monotonic()
             if now - self._last.get(provider, 0.0) < interval:
@@ -373,8 +468,8 @@ def _next_check_at(resource: Resource, outcome: CheckOutcome):
         return now + (_RECHECK_TTL[CheckStatus.INVALID] or timedelta(days=30))
 
     if outcome.status in {CheckStatus.RATE_LIMITED, CheckStatus.ERROR}:
-        # 不是关于链接的结论 —— 退避重试，不要当成失效
-        return now + backoff(resource.check_attempts)
+        # 不是关于链接的结论 —— 退避重试，带随机抖动打散同批限流的惊群重试
+        return now + backoff(resource.check_attempts, jitter=0.2)
 
     ttl = _RECHECK_TTL.get(outcome.status)
     return now + ttl if ttl else None
@@ -410,6 +505,16 @@ async def check_resource(
             detail=f"没有 {resource.provider.value} 的探针",
         )
 
+    if limiter is not None and limiter.intervals.is_circuit_open(resource.provider):
+        remaining = limiter.intervals.circuit_remaining(resource.provider)
+        outcome = CheckOutcome(
+            status=CheckStatus.RATE_LIMITED,
+            detail=f"{resource.provider.value} 熔断冷却中（剩余约 {remaining:.0f}s），跳过本次探测",
+        )
+        return await persist_check_outcome(
+            session, resource, outcome, probe_name=probe.name, prior_status=prior_status
+        )
+
     if limiter is not None:
         await limiter.acquire(resource.provider)
 
@@ -420,6 +525,12 @@ async def check_resource(
         passcode=resource.passcode,
     )
     outcome = await probe.check(ref)
+
+    if limiter is not None:
+        if outcome.status is CheckStatus.RATE_LIMITED:
+            limiter.intervals.on_rate_limited(resource.provider)
+        elif outcome.is_conclusive:
+            limiter.intervals.on_conclusive(resource.provider)
 
     return await persist_check_outcome(
         session, resource, outcome, probe_name=probe.name, prior_status=prior_status
