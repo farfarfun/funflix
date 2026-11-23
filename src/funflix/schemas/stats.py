@@ -22,6 +22,11 @@ class PipelineStatsOut(BaseModel):
 
     extraction_total: int
     extraction_by_model: dict[str, int]
+    extraction_input_tokens: int = 0
+    extraction_output_tokens: int = 0
+
+    work_total: int = 0
+    work_by_type: dict[str, int] = Field(default_factory=dict)
 
     media_total: int
     media_by_type: dict[str, int]

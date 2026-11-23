@@ -14,16 +14,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from farlog import getLogger
-from sqlalchemy import Select, func, or_, select
+from sqlalchemy import Select, Text, column, exists, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from funflix.base.enums import CheckStatus, MediaType, Provider
-from funflix.models import Media, Resource, Work, media_resource
-from funflix.services.text.normalize import norm_key
+from funflix.base.enums import CheckStatus, MediaType, Provider, Quality
+from funflix.models import Media, Resource, Tag, Work, media_resource, media_tag
+from funflix.services.text.normalize import norm_key, tag_norm_key
+
+WorkSort = Literal["latest", "resources", "valid"]
 
 logger = getLogger("funflix")
 
@@ -76,6 +78,13 @@ class SearchQuery:
     include_empty: bool = False
     #: 只返回至少有一条该网盘资源的作品
     provider: Provider | None = None
+    #: 只返回至少有一条该画质资源的作品（4k / 1080p / 720p / sd）
+    quality: Quality | None = None
+    #: 按标签名（题材/地区/语言等）筛选，经 tag_norm_key 归一匹配
+    tag: str | None = None
+    #: 排序方式：latest（入库倒序；有关键词时 PG 先按相似度）
+    #: / resources（资源总数降序） / valid（有效资源数降序）
+    sort: WorkSort = "latest"
     limit: int = 20
     offset: int = 0
     #: 顺带预加载季列表。放在这里而不是让调用方自己加 `options()` ——
@@ -175,6 +184,19 @@ def _has_any_resource():
     )
 
 
+def _tag_exists(tag: str):
+    """「这部作品下至少有一季挂着该标签」子查询，走 `ix_media_tag_tag` 索引。"""
+    tkey = tag_norm_key(tag)
+    tag_cond = or_(Tag.norm_key == tkey, Tag.name == tag) if tkey else (Tag.name == tag)
+    return (
+        select(media_tag.c.media_id)
+        .join(Media, Media.id == media_tag.c.media_id)
+        .join(Tag, Tag.id == media_tag.c.tag_id)
+        .where(Media.work_id == Work.id, tag_cond)
+        .exists()
+    )
+
+
 def _apply_options(stmt: Select, query: SearchQuery) -> Select:
     """实体加载选项，两个后端的 `search` 共用（`count` 不需要）。"""
     if query.with_seasons:
@@ -190,10 +212,19 @@ def _apply_filters(stmt: Select, query: SearchQuery) -> Select:
         stmt = stmt.where(Work.media_type.in_(sorted(VIDEO_MEDIA_TYPES)))
     if query.year is not None:
         stmt = stmt.where(Work.year == query.year)
-    # 下面两个筛选都要求「存在一条满足更严条件的资源」，已经蕴含了「至少有一条
-    # 资源」。它们在场时再加一道空壳过滤只是让规划器多干一遍活，结果一行不差。
-    narrower = query.valid_only or query.provider is not None
-    if not query.include_empty and not narrower:
+    resource_conditions: list[Any] = []
+    if query.valid_only:
+        resource_conditions.append(Resource.check_status == CheckStatus.VALID)
+    if query.provider is not None:
+        resource_conditions.append(Resource.provider == query.provider)
+    if query.quality is not None:
+        resource_conditions.append(Resource.quality == query.quality)
+
+    # 资源条件（valid_only / provider / quality）合并在同一次 EXISTS 里：
+    # 必须存在**同一条**同时满足所有资源条件的链接，同时天然蕴含「至少有一条资源」。
+    if resource_conditions:
+        stmt = stmt.where(_resource_exists(*resource_conditions))
+    elif not query.include_empty:
         # 空壳作品（一条资源都没有）不进结果。
         #
         # 判据用真实存在性而不是 `Work.resource_count > 0`：那是 `counters.py`
@@ -201,15 +232,21 @@ def _apply_filters(stmt: Select, query: SearchQuery) -> Select:
         # 多显示一行严重得多。生产库实测过这不是假想：10,255 行显示「0 条资源」
         # 的作品里有 1,831 行**真的有资源**，只是计数没刷到。
         stmt = stmt.where(_has_any_resource())
-    if query.valid_only:
-        # 至少有一条校验通过的资源。用 EXISTS 而不是 JOIN —— 后者会因为
-        # 一部作品有多条资源而产生重复行，还得再 DISTINCT。
-        stmt = stmt.where(_resource_exists(Resource.check_status == CheckStatus.VALID))
-    if query.provider is not None:
-        # 与 valid_only 是两个独立条件，不要求同一条资源既 valid 又是该网盘 ——
-        # 这样两个筛选可以自由组合，语义更符合直觉。
-        stmt = stmt.where(_resource_exists(Resource.provider == query.provider))
+
+    if query.tag is not None and query.tag.strip():
+        stmt = stmt.where(_tag_exists(query.tag.strip()))
     return stmt
+
+
+def _order_columns(query: SearchQuery, similarity: Any = None) -> list[Any]:
+    """根据排序选项生成 ORDER BY 列表。"""
+    if query.sort == "resources":
+        return [Work.resource_count.desc(), Work.valid_resource_count.desc(), Work.id.desc()]
+    if query.sort == "valid":
+        return [Work.valid_resource_count.desc(), Work.resource_count.desc(), Work.id.desc()]
+    if similarity is not None:
+        return [similarity.desc(), Work.id.desc()]
+    return [Work.id.desc()]
 
 
 class LikeSearchBackend:
@@ -227,7 +264,15 @@ class LikeSearchBackend:
         if not query.keyword:
             return None
         key = norm_key(query.keyword)
-        conditions = [Work.title.icontains(query.keyword, autoescape=True)]
+        conditions = [
+            Work.title.icontains(query.keyword, autoescape=True),
+            Work.original_title.icontains(query.keyword, autoescape=True),
+            exists(
+                select(literal(1))
+                .select_from(func.json_each(Work.aliases))
+                .where(column("value", Text).icontains(query.keyword, autoescape=True))
+            ),
+        ]
         if key:
             conditions.append(Work.norm_key.icontains(key, autoescape=True))
         return or_(*conditions)
@@ -240,7 +285,7 @@ class LikeSearchBackend:
             stmt = stmt.where(clause)
         stmt = _apply_filters(stmt, query)
         stmt = _apply_options(stmt, query)
-        stmt = stmt.order_by(Work.id.desc()).offset(query.offset).limit(query.limit)
+        stmt = stmt.order_by(*_order_columns(query)).offset(query.offset).limit(query.limit)
         return list(await session.scalars(stmt))
 
     async def count(self, session: AsyncSession, query: SearchQuery) -> int:
@@ -299,10 +344,10 @@ class PgTrgmSearchBackend:
             key, similarity = self._similarity(query)
             stmt = stmt.where(self._keyword_clause(query, key))
             stmt = _apply_filters(stmt, query)
-            stmt = stmt.order_by(similarity.desc(), Work.id.desc())
+            stmt = stmt.order_by(*_order_columns(query, similarity=similarity))
         else:
             stmt = _apply_filters(stmt, query)
-            stmt = stmt.order_by(Work.id.desc())
+            stmt = stmt.order_by(*_order_columns(query))
 
         stmt = _apply_options(stmt, query)
         stmt = stmt.offset(query.offset).limit(query.limit)

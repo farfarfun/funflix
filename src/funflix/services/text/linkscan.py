@@ -204,6 +204,11 @@ def identify_provider(url: str) -> tuple[Provider, str] | None:
     return None
 
 
+def pattern_providers() -> frozenset[Provider]:
+    """返回已在 URL 扫描规则里登记了正则的网盘集合。"""
+    return frozenset(provider for provider, _ in _PROVIDER_PATTERNS)
+
+
 def is_non_resource_url(url: str) -> bool:
     """是否属于明确不该落入 resource 表的网页链接。"""
     try:

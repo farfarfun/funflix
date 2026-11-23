@@ -29,6 +29,7 @@ def _tune_sqlite(dbapi_conn: Any, _record: Any) -> None:
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.execute("PRAGMA journal_mode=WAL")
     cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.execute("PRAGMA temp_store=MEMORY")
     cursor.execute("PRAGMA busy_timeout=5000")
     cursor.close()
 
@@ -60,6 +61,7 @@ def create_engine(settings: Settings | None = None) -> AsyncEngine:
         kwargs["pool_size"] = 10
         kwargs["max_overflow"] = 20
         kwargs["pool_pre_ping"] = True
+        kwargs["pool_recycle"] = 1800
         if settings.database_url.startswith("postgresql"):
             # 相似度阈值随连接下发，而不是每次查询前先 SET 一条。
             # `%` 操作符从这个 GUC 取阈值 —— 不设的话回落到 PG 默认的 0.3，

@@ -49,6 +49,29 @@ class ResourceOut(BaseModel):
     seen_count: int = Field(description="被多少条分享文本提到过，可当热度用")
 
 
+class LinkCheckOut(BaseModel):
+    """单次网盘链接校验历史记录。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    provider: Provider
+    share_id: str
+    url: str
+    checked_at: datetime
+    status: CheckStatus
+    http_code: int | None
+    probe: str | None
+    detail: str | None
+    latency_ms: int | None
+
+
+class ResourceDetail(ResourceOut):
+    """单条资源详情，附带最近若干次校验历史供运维排查。"""
+
+    recent_checks: list[LinkCheckOut] = Field(default_factory=list)
+
+
 class ProviderVerifyReportOut(BaseModel):
     """按网盘分组的一轮校验战报。
 

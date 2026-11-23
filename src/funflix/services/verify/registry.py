@@ -45,14 +45,22 @@ def supported_providers() -> list[Provider]:
 
 
 def assert_registry_matches_enum() -> None:
-    """注册表与 `CHECKABLE_PROVIDERS` 必须一致。
+    """注册表、`CHECKABLE_PROVIDERS` 与 URL 识别规则必须一致。
 
-    两者不一致会导致静默的错误行为：枚举里标成可校验但没有探针，
-    资源会一直卡在 unchecked；反过来则永远不会被调度到。
+    三处不一致会导致静默的错误行为：
+    - 枚举标成可校验但没有探针：资源会一直卡在 unchecked；
+    - 探针注册了但漏写 URL 正则：链接会被静默落成 Provider.OTHER，永不进入校验队列。
     """
+    from funflix.services.text.linkscan import pattern_providers
+
     registered = set(_REGISTRY)
     if registered != set(CHECKABLE_PROVIDERS):
         raise RuntimeError(
             f"探针注册表 {sorted(p.value for p in registered)} 与 "
             f"CHECKABLE_PROVIDERS {sorted(p.value for p in CHECKABLE_PROVIDERS)} 不一致"
+        )
+    missing_patterns = registered - set(pattern_providers())
+    if missing_patterns:
+        raise RuntimeError(
+            f"以下可校验网盘缺少 linkscan URL 正则：{sorted(p.value for p in missing_patterns)}"
         )

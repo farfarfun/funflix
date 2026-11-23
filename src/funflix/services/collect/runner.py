@@ -89,6 +89,12 @@ class CollectReport:
         return self.error is None
 
 
+def _merge_state(extra: dict[str, object], state: dict[str, object]) -> dict[str, object]:
+    """合并采集器自定义水位：值为 None 的键会被移除，避免陈旧续翻位置残留。"""
+    merged = {**extra, **state}
+    return {k: v for k, v in merged.items() if v is not None}
+
+
 async def collect_source(
     session: AsyncSession,
     source: Source,
@@ -139,11 +145,8 @@ async def collect_source(
 
         if result.state:
             # 采集器自定义水位（如文档版本号）。合并而非覆盖，
-            # 让采集器只上报本轮变化的部分即可。
-            # 值为 None 表示「清掉这个键」—— 否则采集器没法把一个用完的续翻位置抹掉，
-            # 下一轮会从一个陈旧的位置接着翻。
-            merged = {**source.extra, **result.state}
-            source.extra = {k: v for k, v in merged.items() if v is not None}
+            # 让采集器只上报本轮变化的部分即可；值为 None 表示清掉该键。
+            source.extra = _merge_state(source.extra, result.state)
 
         created, duplicated, skipped = await _ingest_messages(session, source, result.messages)
         report.created += created
@@ -238,7 +241,7 @@ async def _run_backfill(
         report.skipped_empty += skipped
 
         if result.state:
-            source.extra = {**source.extra, **result.state}
+            source.extra = _merge_state(source.extra, result.state)
         if result.backfill_cursor is not None:
             source.backfill_cursor_id = result.backfill_cursor
         if result.backfill_done:

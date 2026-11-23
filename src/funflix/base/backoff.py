@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import random
 from datetime import timedelta
 
 #: 首次失败后的基准等待时长，之后逐次翻倍。
@@ -39,14 +40,24 @@ MAX_SOURCE_FAILURES = 50
 _MAX_EXPONENT = 20
 
 
-def backoff(attempts: int) -> timedelta:
+def backoff(attempts: int, *, jitter: float = 0.0) -> timedelta:
     """第 `attempts` 次失败后应该等多久再试。
 
     `attempts` 从 1 起算：第一次失败传 1，得 2 分钟。
 
     传 0 或负数返回 `BASE_BACKOFF` 而不是 0 —— 立刻重试一个刚刚失败的任务
     只会同样地再失败一次，白白多打一次外部接口。
+
+    Args:
+        attempts: 连续失败次数。
+        jitter: 可选的正向随机抖动比例（如 `0.2` 表示额外叠加 `0%~20%` 随机时长，
+            封顶不超过 `MAX_BACKOFF`），用于打散同批失败任务的惊群重试。
     """
     if attempts <= 0:
-        return BASE_BACKOFF
-    return min(BASE_BACKOFF * 2 ** min(attempts, _MAX_EXPONENT), MAX_BACKOFF)
+        base = BASE_BACKOFF
+    else:
+        base = min(BASE_BACKOFF * 2 ** min(attempts, _MAX_EXPONENT), MAX_BACKOFF)
+    if jitter > 0:
+        extra = base.total_seconds() * random.uniform(0.0, jitter)
+        return min(base + timedelta(seconds=extra), MAX_BACKOFF)
+    return base
