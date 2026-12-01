@@ -453,3 +453,228 @@ class TestMultiRoundHardening:
         assert norm is not None and len(norm) <= 128 and norm.startswith("sha256:")
         assert "title_canon" in JOB_TABLES["parse"]
         assert "invite_code" in PRESERVED_TABLES
+        assert "admin_job" in PRESERVED_TABLES
+
+
+@pytest.mark.asyncio
+class TestPriorityOptimizations:
+    async def test_work_aliases_text_auto_synced_on_insert_and_update(self, session) -> None:
+        w = Work(
+            title="三体",
+            norm_key="三体",
+            original_title="Three-Body",
+            aliases=["三体动画", "3 Body Problem"],
+            media_type=MediaType.TV,
+            year=2023,
+        )
+        session.add(w)
+        await session.flush()
+        assert w.aliases_text == "三体动画 3 Body Problem"
+
+        w.aliases = ["三体剧版", "The Three-Body Problem"]
+        await session.flush()
+        assert w.aliases_text == "三体剧版 The Three-Body Problem"
+
+    async def test_reconcile_counters_repairs_drifted_media_and_work(self, session) -> None:
+        from funflix.services.counters import reconcile_counters
+
+        now = utcnow()
+        work = Work(
+            title="计数漂移剧",
+            norm_key="计数漂移剧",
+            media_type=MediaType.TV,
+            year=2025,
+            aliases=[],
+            season_count=0,
+            resource_count=0,
+            valid_resource_count=0,
+        )
+        session.add(work)
+        await session.flush()
+
+        media = Media(
+            work_id=work.id,
+            season=1,
+            title="计数漂移剧 第1季",
+            norm_key="计数漂移剧",
+            media_type=MediaType.TV,
+            year=2025,
+            aliases=[],
+            resource_count=0,
+            valid_resource_count=0,
+        )
+        r_valid = await _make_resource(session, "rec_v1")
+        r_valid.check_status = CheckStatus.VALID
+        r_invalid = await _make_resource(session, "rec_i1")
+        r_invalid.check_status = CheckStatus.INVALID
+        session.add(media)
+        await session.flush()
+        for r in (r_valid, r_invalid):
+            await session.execute(
+                insert(media_resource).values(media_id=media.id, resource_id=r.id, created_at=now)
+            )
+        await session.commit()
+
+        report = await reconcile_counters(session)
+        await session.commit()
+        assert report.media_drifted == 1
+        assert report.media_repaired == 1
+        assert report.work_drifted == 1
+        assert report.work_repaired == 1
+
+        await session.refresh(media)
+        await session.refresh(work)
+        assert media.resource_count == 2
+        assert media.valid_resource_count == 1
+        assert work.season_count == 1
+        assert work.resource_count == 2
+        assert work.valid_resource_count == 1
+
+    async def test_enrich_works_populates_poster_overview_and_respects_priority(
+        self, session
+    ) -> None:
+        from funflix.services.enrich import MetadataMatch, enrich_works
+
+        class _StubProvider:
+            def __init__(self) -> None:
+                self.seen: list[str] = []
+
+            async def lookup(self, work: Work) -> MetadataMatch | None:
+                self.seen.append(work.title)
+                return MetadataMatch(
+                    tmdb_id=12345,
+                    poster_url="https://image.tmdb.org/t/p/w500/demo.jpg",
+                    overview="一部科幻电影",
+                    original_title="The Wandering Earth",
+                    year=2019,
+                    media_type=MediaType.MOVIE,
+                )
+
+            async def aclose(self) -> None:
+                return None
+
+        hot = Work(
+            title="流浪地球",
+            norm_key="流浪地球",
+            media_type=MediaType.UNKNOWN,
+            year=0,
+            aliases=[],
+            resource_count=10,
+            valid_resource_count=5,
+        )
+        cold = Work(
+            title="冷门片",
+            norm_key="冷门片",
+            media_type=MediaType.MOVIE,
+            year=2024,
+            aliases=[],
+            resource_count=2,
+            valid_resource_count=1,
+        )
+        session.add_all([hot, cold])
+        await session.commit()
+
+        stub = _StubProvider()
+        report = await enrich_works(session, provider=stub, limit=1, rate_per_second=0)
+        await session.commit()
+        assert report.scanned == 1
+        assert report.updated == 1
+        assert stub.seen == ["流浪地球"]
+
+        await session.refresh(hot)
+        assert hot.tmdb_id == 12345
+        assert hot.poster_url == "https://image.tmdb.org/t/p/w500/demo.jpg"
+        assert hot.overview == "一部科幻电影"
+        assert hot.original_title == "The Wandering Earth"
+        assert hot.year == 2019
+        assert hot.media_type is MediaType.MOVIE
+
+    async def test_collect_daily_trends_zero_fills_days_and_counts_activity(self, session) -> None:
+        from funflix.base.enums import SourceType
+        from funflix.models import LinkCheck, RawDocument
+        from funflix.services.stats import collect_daily_trends
+
+        now = utcnow()
+        session.add(
+            RawDocument(
+                content="测试采集文本",
+                content_hash="hash_trend_1",
+                source_type=SourceType.MANUAL,
+                collected_at=now,
+            )
+        )
+        await _make_resource(session, "trend_r1")
+        session.add(
+            LinkCheck(
+                provider=Provider.QUARK,
+                share_id="trend_r1",
+                url="https://pan.quark.cn/s/trend_r1",
+                checked_at=now,
+                status=CheckStatus.VALID,
+                http_code=200,
+                probe="stub",
+            )
+        )
+        await session.commit()
+
+        points = await collect_daily_trends(session, days=7)
+        assert len(points) == 7
+        today = points[-1]
+        assert today.raw_created == 1
+        assert today.resources_created == 1
+        assert today.checks_total == 1
+        assert today.checks_valid == 1
+
+    async def test_query_service_fetch_work_detail_and_related(self, session) -> None:
+        from funflix.services.query import fetch_related_works, fetch_work_detail
+
+        now = utcnow()
+        w1 = Work(
+            title="查询主剧",
+            norm_key="查询主剧",
+            media_type=MediaType.TV,
+            year=2025,
+            aliases=[],
+            resource_count=1,
+            valid_resource_count=1,
+        )
+        w2 = Work(
+            title="查询相关剧",
+            norm_key="查询相关剧",
+            media_type=MediaType.TV,
+            year=2025,
+            aliases=[],
+            resource_count=2,
+            valid_resource_count=2,
+        )
+        session.add_all([w1, w2])
+        await session.flush()
+        m1 = Media(
+            work_id=w1.id,
+            season=1,
+            title="查询主剧 第1季",
+            norm_key="查询主剧",
+            media_type=MediaType.TV,
+            year=2025,
+            aliases=[],
+        )
+        res = await _make_resource(session, "qry_r1")
+        res.check_status = CheckStatus.VALID
+        session.add(m1)
+        await session.flush()
+        await session.execute(
+            insert(media_resource).values(media_id=m1.id, resource_id=res.id, created_at=now)
+        )
+        await session.commit()
+
+        fetched = await fetch_work_detail(session, w1.id)
+        assert fetched is not None
+        work, tags = fetched
+        assert work.id == w1.id
+        assert len(work.seasons) == 1
+        assert len(work.seasons[0].resources) == 1
+        assert tags == []
+
+        related = await fetch_related_works(session, w1.id, limit=5)
+        assert related is not None
+        assert [w.title for w in related] == ["查询相关剧"]

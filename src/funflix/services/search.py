@@ -325,6 +325,10 @@ class PgTrgmSearchBackend:
             # 的 trigram 相似度可能低于阈值，但用户明显想要它。
             Work.norm_key.contains(key, autoescape=True),
             Work.title.icontains(query.keyword, autoescape=True),
+            # 原名与别名副本各自挂有 gin_trgm_ops 索引，PG 会用 BitmapOr 合并扫描，
+            # 保持与 LikeSearchBackend 和前端「搜剧名/原名/别名」语义一致。
+            Work.original_title.icontains(query.keyword, autoescape=True),
+            Work.aliases_text.icontains(query.keyword, autoescape=True),
         )
 
     async def search(self, session: AsyncSession, query: SearchQuery) -> list[Work]:

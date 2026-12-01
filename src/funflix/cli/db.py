@@ -309,6 +309,38 @@ def db_relink_checks(
     _ok("校验状态恢复完成")
 
 
+@db_app.command("reconcile-counters")
+def db_reconcile_counters(
+    limit: Annotated[
+        int | None,
+        typer.Option("--limit", help="每级最多修复多少行，默认全量对账"),
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="跳过确认")] = False,
+) -> None:
+    """对账并修复漂移的季/作品冗余计数（resource_count / valid_resource_count）。"""
+    from funflix.base.db import session_scope
+    from funflix.services.counters import reconcile_counters
+
+    if not yes and not typer.confirm("将扫描并修复计数漂移的 Media 与 Work 行，继续？"):
+        raise typer.Abort()
+
+    async def _do():
+        async with session_scope() as session:
+            return await reconcile_counters(session, limit=limit)
+
+    report = _run(_do)
+    _table(
+        [
+            ["漂移季（Media）", report.media_drifted],
+            ["已修复季", report.media_repaired],
+            ["漂移作品（Work）", report.work_drifted],
+            ["已修复作品", report.work_repaired],
+        ],
+        ["项", "数量"],
+    )
+    _ok("冗余计数对账完成")
+
+
 @db_app.command("info")
 def db_info() -> None:
     """显示当前连接的数据库（只显示方言，URL 含密码不打印）。"""

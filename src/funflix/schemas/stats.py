@@ -39,3 +39,15 @@ class PipelineStatsOut(BaseModel):
     media_resource_total: int
 
     check_total: int
+
+
+class DailyTrendPointOut(BaseModel):
+    """单日流水线趋势数据点。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    date: str
+    raw_created: int = 0
+    resources_created: int = 0
+    checks_total: int = 0
+    checks_valid: int = 0

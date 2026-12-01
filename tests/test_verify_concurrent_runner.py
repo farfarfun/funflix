@@ -802,6 +802,7 @@ class TestRateLimitFeedback:
 
         def capture(*args, **kwargs):
             limiter = real(*args, **kwargs)
+            limiter.intervals._circuit_cooldown = 0.05
             captured.append(limiter)
             return limiter
 
@@ -830,6 +831,7 @@ class TestRateLimitFeedback:
 
         def capture(*args, **kwargs):
             limiter = real(*args, **kwargs)
+            limiter.intervals._circuit_cooldown = 0.05
             captured.append(limiter)
             return limiter
 

@@ -46,7 +46,7 @@ logger = getLogger("funflix")
 #: 而全量重建的生产库只有一个账号：清掉之后运维区就登不进去了，密码哈希是
 #: 单向的，`db reset` 的报告里也救不回来，只能让人重新 `funflix user create`。
 #: `db reset --help` 写的是「采集源配置保留」，顺手清掉账号属于意料之外的破坏。
-PRESERVED_TABLES = frozenset({"source", "user", "invite_code", "alembic_version"})
+PRESERVED_TABLES = frozenset({"source", "user", "invite_code", "admin_job", "alembic_version"})
 
 #: `relink_checks` 每次往返携带的行数。见那里关于 84 万次往返的说明。
 #:

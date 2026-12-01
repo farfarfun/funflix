@@ -890,3 +890,47 @@ def ingest(
 
     created, duplicated = _run(_do)
     _ok(f"导入完成：新增 {created} 条，重复跳过 {duplicated} 条")
+
+
+# --- enrich ------------------------------------------------------------------
+
+
+@app.command("enrich")
+def enrich(
+    limit: Annotated[int, typer.Option("--limit", min=1, help="本轮最多富化多少部热门作品")] = 50,
+    include_unverified: Annotated[
+        bool, typer.Option("--all", help="包含尚无有效资源的作品（默认仅富化有可用资源的）")
+    ] = False,
+    rate: Annotated[float, typer.Option("--rate", min=0.1, help="每秒请求上限")] = 3.0,
+) -> None:
+    """用 TMDB 为热门影视作品补齐海报、简介、原名与年份。"""
+    from funflix.base.db import session_scope
+    from funflix.services.enrich import enrich_works
+
+    async def _do():
+        async with session_scope() as session:
+            report = await enrich_works(
+                session,
+                limit=limit,
+                valid_only=not include_unverified,
+                rate_per_second=rate,
+            )
+            await session.commit()
+            return report
+
+    try:
+        report = _run(_do)
+    except ValueError as exc:
+        _fail(str(exc))
+
+    _table(
+        [
+            ["扫描作品", report.scanned],
+            ["匹配命中", report.matched],
+            ["已更新", report.updated],
+            ["未命中", report.missed],
+            ["异常", report.errors],
+        ],
+        ["项", "数量"],
+    )
+    _ok("作品元数据富化完成")

@@ -10,6 +10,7 @@ JSON 序列化需要字符串键，CLI 打印也只用得到字面值。
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import case, func, select
@@ -25,6 +26,7 @@ from funflix.models import (
     Source,
     Work,
     media_resource,
+    utcnow,
 )
 
 
@@ -206,3 +208,88 @@ async def collect_stats(session: AsyncSession) -> PipelineStats:
         media_resource_total=await count(media_resource),
         check_total=await count(LinkCheck),
     )
+
+
+@dataclass(slots=True)
+class DailyTrendPoint:
+    """单日流水线活跃趋势点（按 UTC 日期聚合）。"""
+
+    date: str
+    raw_created: int = 0
+    resources_created: int = 0
+    checks_total: int = 0
+    checks_valid: int = 0
+
+
+def _day_bucket_expr(session: AsyncSession, column: Any) -> Any:
+    """按方言返回 YYYY-MM-DD 分组表达式。"""
+    bind = getattr(session, "bind", None)
+    dialect = getattr(getattr(bind, "dialect", None), "name", "")
+    if dialect == "postgresql":
+        return func.to_char(func.timezone("UTC", column), "YYYY-MM-DD")
+    return func.strftime("%Y-%m-%d", column)
+
+
+async def collect_daily_trends(session: AsyncSession, *, days: int = 7) -> list[DailyTrendPoint]:
+    """统计最近 N 天（含今天，UTC）的每日采集文本、新增资源与校验吞吐趋势。
+
+    所有查询都带 `>= cutoff` 范围条件，可走 `created_at` / `checked_at` 索引。
+    """
+    span = max(1, min(days, 30))
+    now = utcnow()
+    start_day = (now - timedelta(days=span - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    day_raw = _day_bucket_expr(session, RawDocument.created_at)
+    raw_rows = (
+        await session.execute(
+            select(day_raw, func.count())
+            .select_from(RawDocument)
+            .where(RawDocument.created_at >= start_day)
+            .group_by(day_raw)
+        )
+    ).all()
+    raw_map = {str(d): int(c) for d, c in raw_rows if d}
+
+    day_res = _day_bucket_expr(session, Resource.created_at)
+    res_rows = (
+        await session.execute(
+            select(day_res, func.count())
+            .select_from(Resource)
+            .where(Resource.created_at >= start_day)
+            .group_by(day_res)
+        )
+    ).all()
+    res_map = {str(d): int(c) for d, c in res_rows if d}
+
+    day_chk = _day_bucket_expr(session, LinkCheck.checked_at)
+    chk_rows = (
+        await session.execute(
+            select(
+                day_chk,
+                func.count(),
+                func.coalesce(
+                    func.sum(case((LinkCheck.status == CheckStatus.VALID, 1), else_=0)),
+                    0,
+                ),
+            )
+            .select_from(LinkCheck)
+            .where(LinkCheck.checked_at >= start_day)
+            .group_by(day_chk)
+        )
+    ).all()
+    chk_map = {str(d): (int(total), int(valid or 0)) for d, total, valid in chk_rows if d}
+
+    points: list[DailyTrendPoint] = []
+    for offset in range(span):
+        day_str = (start_day + timedelta(days=offset)).strftime("%Y-%m-%d")
+        chk_total, chk_valid = chk_map.get(day_str, (0, 0))
+        points.append(
+            DailyTrendPoint(
+                date=day_str,
+                raw_created=raw_map.get(day_str, 0),
+                resources_created=res_map.get(day_str, 0),
+                checks_total=chk_total,
+                checks_valid=chk_valid,
+            )
+        )
+    return points

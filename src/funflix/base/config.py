@@ -90,6 +90,19 @@ def _normalize_database_url(value: str) -> str:
     return to_async_url(value)
 
 
+def resolve_tmdb_api_key() -> str | None:
+    """从 funsecret 读取可选的 TMDB API Key（funflix/tmdb/api_key），未配返回 None。"""
+    try:
+        from funsecret import read_secret
+    except ImportError:
+        return None
+    try:
+        value = read_secret("funflix", "tmdb", "api_key")
+    except Exception:
+        return None
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
 class Settings(BaseSettings):
     """全局配置。
 
@@ -184,6 +197,13 @@ class Settings(BaseSettings):
     ingest_max_batch: int = 200
     #: 单条原始文本的最大长度，超出直接拒绝（避免 LLM 阶段爆 token）
     ingest_max_content_length: int = 100_000
+
+    # --- 外部元数据富化（TMDB，可选）---
+    #: TMDB v3 API Key 或 v4 Bearer Token；未配置时富化功能静默跳过
+    tmdb_api_key: str | None = Field(default_factory=resolve_tmdb_api_key)
+    tmdb_api_base: str = "https://api.themoviedb.org/3"
+    tmdb_image_base: str = "https://image.tmdb.org/t/p/w500"
+    tmdb_language: str = "zh-CN"
 
     @field_validator("database_url", "remote_database_url", mode="after")
     @classmethod

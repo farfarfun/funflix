@@ -52,8 +52,8 @@ async def pg_session():
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
-        # 与 migrations/versions/a1b2c3d4e5f6_pg_trgm_search.py 及
-        # b1c2d3e4f5a6（Work 表）保持一致
+        # 与 migrations/versions/a1b2c3d4e5f6_pg_trgm_search.py、
+        # b1c2d3e4f5a6（Work 表）及 d1e2f3a4b5c6（原名/别名检索）保持一致
         for table in ("media", "work"):
             for column in ("norm_key", "title"):
                 await conn.execute(
@@ -62,6 +62,12 @@ async def pg_session():
                         f"ON {table} USING gin ({column} gin_trgm_ops)"
                     )
                 )
+        for column in ("original_title", "aliases_text"):
+            await conn.execute(
+                text(
+                    f"CREATE INDEX ix_work_{column}_trgm ON work USING gin ({column} gin_trgm_ops)"
+                )
+            )
 
     maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with maker() as s:

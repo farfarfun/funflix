@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterable
+from dataclasses import dataclass
 
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from funflix.base.enums import CheckStatus
@@ -215,3 +216,99 @@ async def refresh_for_resource(session: AsyncSession, resource_id: uuid.UUID) ->
         )
     )
     return await refresh_counters_for_media(session, media_ids)
+
+
+@dataclass(slots=True)
+class CounterReconcileReport:
+    """冗余计数对账与修复战报。"""
+
+    media_drifted: int = 0
+    work_drifted: int = 0
+    media_repaired: int = 0
+    work_repaired: int = 0
+
+
+async def reconcile_counters(
+    session: AsyncSession,
+    *,
+    limit: int | None = None,
+    batch_size: int = 500,
+) -> CounterReconcileReport:
+    """对账并修复漂移的 `Media` / `Work` 冗余计数（先季后作品，保证两级自洽）。
+
+    相比盲目全表重算，这里先用聚合子查询筛选出计数真正漂移的行，再分批调用
+    `refresh_media_counters` / `refresh_work_counters` 修复。
+    """
+    report = CounterReconcileReport()
+    chunk_size = max(1, batch_size)
+
+    # 1. 找出 resource_count / valid_resource_count 与真实关联不一致的 Media
+    actual_media = (
+        select(
+            media_resource.c.media_id.label("media_id"),
+            func.count().label("actual_total"),
+            func.coalesce(
+                func.sum(case((Resource.check_status == CheckStatus.VALID, 1), else_=0)),
+                0,
+            ).label("actual_valid"),
+        )
+        .select_from(media_resource)
+        .join(Resource, Resource.id == media_resource.c.resource_id)
+        .group_by(media_resource.c.media_id)
+        .subquery()
+    )
+    media_stmt = (
+        select(Media.id)
+        .outerjoin(actual_media, actual_media.c.media_id == Media.id)
+        .where(
+            or_(
+                Media.resource_count != func.coalesce(actual_media.c.actual_total, 0),
+                Media.valid_resource_count != func.coalesce(actual_media.c.actual_valid, 0),
+            )
+        )
+        .order_by(Media.id)
+    )
+    if limit is not None:
+        media_stmt = media_stmt.limit(limit)
+
+    drifted_media_ids = list(await session.scalars(media_stmt))
+    report.media_drifted = len(drifted_media_ids)
+    for start in range(0, len(drifted_media_ids), chunk_size):
+        chunk = drifted_media_ids[start : start + chunk_size]
+        report.media_repaired += await refresh_media_counters(session, chunk)
+    if drifted_media_ids:
+        await session.flush()
+
+    # 2. 在季级计数修正后，再对账 Work 的 season_count / resource_count / valid_resource_count
+    actual_work = (
+        select(
+            Media.work_id.label("work_id"),
+            func.count().label("actual_seasons"),
+            func.coalesce(func.sum(Media.resource_count), 0).label("actual_total"),
+            func.coalesce(func.sum(Media.valid_resource_count), 0).label("actual_valid"),
+        )
+        .group_by(Media.work_id)
+        .subquery()
+    )
+    work_stmt = (
+        select(Work.id)
+        .outerjoin(actual_work, actual_work.c.work_id == Work.id)
+        .where(
+            or_(
+                Work.season_count != func.coalesce(actual_work.c.actual_seasons, 0),
+                Work.resource_count != func.coalesce(actual_work.c.actual_total, 0),
+                Work.valid_resource_count != func.coalesce(actual_work.c.actual_valid, 0),
+            )
+        )
+        .order_by(Work.id)
+    )
+    if limit is not None:
+        work_stmt = work_stmt.limit(limit)
+
+    drifted_work_ids = list(await session.scalars(work_stmt))
+    report.work_drifted = len(drifted_work_ids)
+    for start in range(0, len(drifted_work_ids), chunk_size):
+        chunk = drifted_work_ids[start : start + chunk_size]
+        report.work_repaired += await refresh_work_counters(session, chunk)
+
+    return report

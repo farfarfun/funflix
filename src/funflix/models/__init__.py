@@ -4,6 +4,7 @@
 Alembic 的 env.py 依赖这一点来做 autogenerate。
 """
 
+from funflix.models.admin_job import AdminJob
 from funflix.models.association import media_resource
 from funflix.models.base import Base, TimestampMixin, UTCDateTime, utcnow
 from funflix.models.canon import CANON_PROMPT_VERSION, CanonState, TitleCanon
@@ -28,6 +29,7 @@ __all__ = [
     "CANON_PROMPT_VERSION",
     "NO_SEASON",
     "UNKNOWN_YEAR",
+    "AdminJob",
     "Base",
     "CanonState",
     "Extraction",

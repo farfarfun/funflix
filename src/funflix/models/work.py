@@ -48,6 +48,11 @@ class Work(TimestampMixin, Base):
     #: 收集到的各种叫法（简繁、别名、带噪声的原始标题）。
     #: 归并时把被合并方的标题并进来，保留可追溯性。
     aliases: Mapped[list[str]] = mapped_column(JsonType, nullable=False, default=list)
+    #: `aliases` 的空格拼接文本副本，供 PostgreSQL `pg_trgm` GIN 索引做别名模糊检索。
+    #: 由 ORM before_insert/before_update 事件自动同步，调用方无需手动维护。
+    aliases_text: Mapped[str] = mapped_column(
+        sa.Text, nullable=False, default="", server_default=""
+    )
 
     media_type: Mapped[MediaType] = mapped_column(
         enum_col(MediaType), nullable=False, default=MediaType.UNKNOWN
@@ -75,8 +80,26 @@ class Work(TimestampMixin, Base):
         cascade="all, delete-orphan",
     )
 
-    __table_args__ = (sa.Index("ix_work_title", "title"),)
+    __table_args__ = (
+        sa.Index("ix_work_title", "title"),
+        sa.Index("ix_work_sort_resources", "resource_count", "valid_resource_count", "id"),
+        sa.Index("ix_work_sort_valid", "valid_resource_count", "resource_count", "id"),
+        sa.Index("ix_work_type_year", "media_type", "year"),
+    )
 
     @property
     def year_or_none(self) -> int | None:
         return None if self.year == UNKNOWN_YEAR else self.year
+
+
+def format_aliases_text(aliases: list[str] | None) -> str:
+    """把别名列表压成空格分隔文本，供 PG trigram 索引检索。"""
+    if not aliases:
+        return ""
+    return " ".join(part.strip() for part in aliases if isinstance(part, str) and part.strip())
+
+
+@sa.event.listens_for(Work, "before_insert")
+@sa.event.listens_for(Work, "before_update")
+def _sync_work_aliases_text(_mapper, _connection, target: Work) -> None:
+    target.aliases_text = format_aliases_text(target.aliases)
