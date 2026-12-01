@@ -31,6 +31,7 @@ import asyncio
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from farlog import getLogger
 from sqlalchemy import func, select, update
@@ -43,10 +44,10 @@ from funflix.base.dbconflict import (
     is_write_conflict,
 )
 from funflix.base.enums import MediaType
-from funflix.models import Media, Work
+from funflix.models import Media, Work, media_resource
 from funflix.models.base import utcnow
 from funflix.models.media import UNKNOWN_YEAR
-from funflix.models.repair import RepairKind, RepairState, RepairTask
+from funflix.models.repair import RepairKind, RepairState, RepairSymptom, RepairTask
 from funflix.services.canon.assign import assign_identities
 from funflix.services.canon.purge import delete_media_rows
 from funflix.services.counters import refresh_media_counters, refresh_work_counters
@@ -170,13 +171,33 @@ async def _apply_deletes(
     if not tasks:
         return
     by_media = {t.media_id: t for t in tasks}
-    alive = set(await session.scalars(select(Media.id).where(Media.id.in_(list(by_media)))))
+    media_id_list = list(by_media)
+    alive: set[uuid.UUID] = set()
+    for start in range(0, len(media_id_list), CHUNK):
+        chunk = media_id_list[start : start + CHUNK]
+        alive.update(await session.scalars(select(Media.id).where(Media.id.in_(chunk))))
+
+    # 纵深防御：对 EMPTY_SHELL 删除任务在执行前再次确认 media_resource 确实为空，
+    # 防止 scan→apply 窗口期新写入资源或历史遗留误报任务误删仍有链接的作品。
+    empty_shell_ids = [mid for mid in alive if by_media[mid].symptom == RepairSymptom.EMPTY_SHELL]
+    still_has_links: set[uuid.UUID] = set()
+    for start in range(0, len(empty_shell_ids), CHUNK):
+        chunk = empty_shell_ids[start : start + CHUNK]
+        still_has_links.update(
+            await session.scalars(
+                select(media_resource.c.media_id)
+                .where(media_resource.c.media_id.in_(chunk))
+                .distinct()
+            )
+        )
+    if still_has_links:
+        alive -= still_has_links
 
     now = utcnow()
     for media_id, task in by_media.items():
         if media_id in alive:
             continue
-        # 已经不在了（上一轮被别的路径删掉），目的已达成。
+        # 已经不在了（上一轮被别的路径删掉）或空壳复检发现已有资源，跳过不删。
         task.status = RepairState.SKIPPED
         task.applied_at = now
         report.skipped += 1
@@ -201,7 +222,7 @@ _RETITLE_COUNTERS = ("skipped", "retitled")
 
 
 async def _apply_retitles(
-    session: AsyncSession, tasks: list[RepairTask], report: ApplyReport
+    session: AsyncSession, tasks: list[RepairTask] | list[uuid.UUID], report: ApplyReport
 ) -> None:
     """纯 UPDATE 刷标题 / 类型 / 年份，不动身份。
 
@@ -216,7 +237,7 @@ async def _apply_retitles(
     """
     # 只留主键往下传，ORM 对象由每批自己重新加载 —— 失败批次的回滚会让
     # **整个会话**里的任务行过期（见 `_load_tasks`）。
-    ids = [task.id for task in tasks]
+    ids = [t if isinstance(t, uuid.UUID) else t.id for t in tasks]
     for start in range(0, len(ids), CHUNK):
         batch_ids = ids[start : start + CHUNK]
         if not await _retitle_batch_with_retry(session, batch_ids, report):
@@ -228,12 +249,13 @@ async def _retitle_batch(
 ) -> None:
     """刷一批的标题 / 类型 / 年份。一批一个事务，要么整批落库要么整批不动。"""
     now = utcnow()
-    found = select(Media.id, Media.title, Media.media_type, Media.year).where(
+    found = select(Media.id, Media.title, Media.media_type, Media.year, Media.work_id).where(
         Media.id.in_([t.media_id for t in batch])
     )
-    rows: dict[uuid.UUID, tuple[str, MediaType, int]] = {
-        row[0]: (row[1], row[2], row[3]) for row in (await session.execute(found)).all()
+    rows: dict[uuid.UUID, tuple[str, MediaType, int, uuid.UUID | None]] = {
+        row[0]: (row[1], row[2], row[3], row[4]) for row in (await session.execute(found)).all()
     }
+    work_updates: dict[uuid.UUID, tuple[MediaType, int]] = {}
     for task in batch:
         current = rows.get(task.media_id)
         if current is None:
@@ -241,7 +263,7 @@ async def _retitle_batch(
             task.applied_at = now
             report.skipped += 1
             continue
-        cur_title, cur_type, cur_year = current
+        cur_title, cur_type, cur_year, work_id = current
         # payload 是 JSON，取出来的都是 Any —— 缺字段就沿用当前值，
         # 而不是让 `MediaType(None)` 在这里炸掉。
         title = str(task.payload.get("title") or cur_title)
@@ -249,7 +271,7 @@ async def _retitle_batch(
         media_type = MediaType(str(raw_type)) if raw_type else cur_type
         raw_year = task.payload.get("year")
         year = int(raw_year) if isinstance(raw_year, int) else cur_year
-        if (title, media_type, year) == current:
+        if (title, media_type, year) == (cur_title, cur_type, cur_year):
             # scan 之后 parse 顺手改对了。
             task.status = RepairState.SKIPPED
             task.applied_at = now
@@ -265,9 +287,33 @@ async def _retitle_batch(
                 year=year,
             )
         )
+        if work_id is not None and (media_type is not MediaType.UNKNOWN or year != UNKNOWN_YEAR):
+            work_updates[work_id] = (media_type, year)
         task.status = RepairState.APPLIED
         task.applied_at = now
         report.retitled += 1
+
+    # 将分类/年份同步到所属 Work，否则搜索（查 Work.media_type）看不到 retitle 判出的类型。
+    if work_updates:
+        work_rows = (
+            await session.execute(
+                select(Work.id, Work.media_type, Work.year).where(Work.id.in_(list(work_updates)))
+            )
+        ).all()
+        non_video_decisive = (MediaType.BOOK, MediaType.COMIC, MediaType.OTHER)
+        for wid, w_type, w_year in work_rows:
+            new_type, new_year = work_updates[wid]
+            values: dict[str, Any] = {}
+            if new_type is not MediaType.UNKNOWN and (
+                w_type is MediaType.UNKNOWN or new_type in non_video_decisive
+            ):
+                if new_type is not w_type:
+                    values["media_type"] = new_type
+            if w_year == UNKNOWN_YEAR and new_year != UNKNOWN_YEAR:
+                values["year"] = new_year
+            if values:
+                await session.execute(update(Work).where(Work.id == wid).values(**values))
+
     await session.commit()
 
 
@@ -564,7 +610,7 @@ async def _apply_rehomes(
     survivors: set[uuid.UUID] = set()
     # 只留主键往下传，ORM 对象由每批自己重新加载 —— 失败批次的回滚会让
     # **整个会话**里的任务行过期，后面的批次不能再依赖手上这些对象还可读。
-    ids = [task.id for task in tasks]
+    ids = [t if isinstance(t, uuid.UUID) else t.id for t in tasks]
 
     for start in range(0, len(ids), CHUNK):
         batch_ids = ids[start : start + CHUNK]
@@ -661,10 +707,13 @@ async def apply_repairs(
     if dry_run:
         return report
 
+    # 提前抽出主键列表：`_apply_retitles` 若因写冲突回滚，会让整个 session 中的
+    # ORM 对象（包括尚未处理的 `tasks[REHOME]`）过期，后续访问 `task.id` 会抛 MissingGreenlet。
+    retitle_ids = [t.id for t in tasks[RepairKind.RETITLE]]
+    rehome_ids = [t.id for t in tasks[RepairKind.REHOME]]
+
     await _apply_deletes(session, tasks[RepairKind.DELETE], report)
-    await _apply_retitles(session, tasks[RepairKind.RETITLE], report)
-    touched, survivors = await _apply_rehomes(
-        session, tasks[RepairKind.REHOME], report, on_progress
-    )
+    await _apply_retitles(session, retitle_ids, report)
+    touched, survivors = await _apply_rehomes(session, rehome_ids, report, on_progress)
     await _recount(session, report, sorted(touched), sorted(survivors))
     return report

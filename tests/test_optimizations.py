@@ -308,3 +308,148 @@ class TestCliSmoke:
 
         merged = _merge_state({"a": "1", "b": "2"}, {"b": None, "c": "3"})
         assert merged == {"a": "1", "c": "3"}
+
+
+@pytest.mark.asyncio
+class TestMultiRoundHardening:
+    async def test_repair_never_deletes_live_media_with_stale_zero_counter(self, session) -> None:
+        from funflix.models.repair import RepairKind, RepairState, RepairSymptom, RepairTask
+        from funflix.services.repair.apply import apply_repairs
+        from funflix.services.repair.scan import scan_media
+
+        now = utcnow()
+        work = Work(
+            title="有效测试剧",
+            norm_key="有效测试剧",
+            media_type=MediaType.TV,
+            year=2025,
+            aliases=[],
+            resource_count=0,
+        )
+        session.add(work)
+        await session.flush()
+        media = Media(
+            work_id=work.id,
+            season=1,
+            title="有效测试剧",
+            norm_key="有效测试剧",
+            media_type=MediaType.TV,
+            year=2025,
+            aliases=[],
+            resource_count=0,  # 故意制造滞后的 0 计数
+        )
+        res = await _make_resource(session, "live_stale_cnt")
+        session.add(media)
+        await session.flush()
+        await session.execute(
+            insert(media_resource).values(media_id=media.id, resource_id=res.id, created_at=now)
+        )
+        await session.commit()
+
+        # scan 不应把实际有资源的 media 判成 EMPTY_SHELL
+        scan_report = await scan_media(session, dry_run=False)
+        assert scan_report.delete == 0
+
+        # 纵深防御：即使队列里存在历史遗留的 EMPTY_SHELL 任务，apply 也会跳过不删
+        session.add(
+            RepairTask(
+                kind=RepairKind.DELETE,
+                symptom=RepairSymptom.EMPTY_SHELL,
+                media_id=media.id,
+                payload={},
+                status=RepairState.PENDING,
+                detected_at=now,
+            )
+        )
+        await session.commit()
+        apply_report = await apply_repairs(session, dry_run=False, force=True)
+        assert apply_report.deleted == 0
+        assert apply_report.skipped == 1
+        assert await session.get(Media, media.id) is not None
+
+    async def test_repair_retitle_propagates_media_type_and_year_to_work(self, session) -> None:
+        from funflix.models.repair import RepairKind, RepairState, RepairSymptom, RepairTask
+        from funflix.services.repair.apply import apply_repairs
+
+        now = utcnow()
+        work = Work(
+            title="修仙小说",
+            norm_key="修仙小说",
+            media_type=MediaType.UNKNOWN,
+            year=0,
+            aliases=[],
+        )
+        session.add(work)
+        await session.flush()
+        media = Media(
+            work_id=work.id,
+            season=0,
+            title="修仙小说 作者:某人",
+            norm_key="修仙小说",
+            media_type=MediaType.UNKNOWN,
+            year=0,
+            aliases=[],
+        )
+        session.add(media)
+        await session.flush()
+        session.add(
+            RepairTask(
+                kind=RepairKind.RETITLE,
+                symptom=RepairSymptom.TITLE_DRIFT,
+                media_id=media.id,
+                payload={"title": "修仙小说", "media_type": MediaType.BOOK.value, "year": 2024},
+                status=RepairState.PENDING,
+                detected_at=now,
+            )
+        )
+        await session.commit()
+
+        report = await apply_repairs(session, dry_run=False, force=True)
+        assert report.retitled == 1
+        await session.refresh(work)
+        assert work.media_type is MediaType.BOOK
+        assert work.year == 2024
+
+    async def test_claim_resources_reclaims_crashed_checking_with_null_next_check(
+        self, session
+    ) -> None:
+        from funflix.worker.claim import claim_resources
+
+        past = utcnow() - timedelta(hours=1)
+        res = Resource(
+            provider=Provider.QUARK,
+            share_id="stuck_checking",
+            url="https://pan.quark.cn/s/stuck_checking",
+            check_status=CheckStatus.CHECKING,
+            next_check_at=None,
+            lease_until=past,
+            first_seen_at=past,
+            last_seen_at=past,
+        )
+        session.add(res)
+        await session.commit()
+
+        claimed = await claim_resources(session, limit=10)
+        assert [r.id for r in claimed.rows] == [res.id]
+        assert claimed.reclaimed == 1
+
+    async def test_bencode_negative_length_does_not_infinite_loop(self) -> None:
+        from funflix.services.collect.web import _torrent_magnet
+
+        assert _torrent_magnet(b"d-3:xyze", "malicious") is None
+        assert _torrent_magnet(b"d-1:ae", "malicious") is None
+
+    async def test_size_overflow_rss_url_and_table_guards(self) -> None:
+        from funflix.services.collect.rss import RSSCollector
+        from funflix.services.maintenance import PRESERVED_TABLES
+        from funflix.services.sync.tables import JOB_TABLES
+        from funflix.services.text.normalize import extract_size_bytes
+
+        assert extract_size_bytes("999999999999999999999999999999TB") is None
+        assert extract_size_bytes("7.5GB") == int(7.5 * 1024**3)
+        assert RSSCollector.normalize_identifier("http://[::1/feed.xml") is None
+        long_feed = "https://example.com/feed/" + "a" * 200 + ".xml"
+        norm = RSSCollector.normalize_identifier(long_feed)
+        assert norm is not None and len(norm) <= 128 and norm.startswith("sha256:")
+        assert "title_canon" in JOB_TABLES["parse"]
+        assert "invite_code" in PRESERVED_TABLES

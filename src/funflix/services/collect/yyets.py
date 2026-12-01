@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
@@ -287,7 +288,7 @@ class YYeTsCollector(SupportsProgress):
             if (source.extra or {}).get(_SNAPSHOT_STATE_KEY) == _SNAPSHOT_SHA1:
                 return FetchResult(title="人人影视历史快照", backfill_done=True)
             response = await self._get(source.url)
-            messages = _snapshot_messages(response.content)
+            messages = await asyncio.to_thread(_snapshot_messages, response.content)
             self._report("fetch", 1, 1, len(messages), position=_SNAPSHOT_SHA1[:8])
             return FetchResult(
                 messages=messages,

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "funflix"
-version = "1.0.42"
+version = "1.0.43"
 description = "影视资源分享文本的结构化采集、解析与网盘链接校验"
 readme = "README.md"
 # 组织统一下限是 3.10，这里抬到 3.12 是有依据的例外（todo-list#970 核实）：
@@ -39,7 +39,7 @@ dependencies = [
 
     "asyncpg>=0.29",
 
-    "funsecret>=1.4.100",
+    "funsecret>=2.1.1",
 
     "funworker>=0.1.5",
 

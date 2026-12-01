@@ -25,9 +25,11 @@ from datetime import timedelta
 from typing import Any
 
 from farlog import getLogger
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from funflix.base.enums import CheckStatus, Provider
+from funflix.models import RawDocument, Resource, Source
 from funflix.services.collect.registry import get_collector
 from funflix.services.collect.runner import collect_source
 from funflix.services.extract.base import Extractor
@@ -116,8 +118,14 @@ async def run_collect_batch(
         report.reclaimed += claimed.reclaimed
         report.abandoned += claimed.abandoned
 
-        for source in claimed.rows:
+        source_ids = [s.id for s in claimed.rows]
+        by_id = {s.id: s for s in claimed.rows}
+        rolled_back = False
+        for source_id in source_ids:
             try:
+                source = await session.get(Source, source_id) if rolled_back else by_id[source_id]
+                if source is None:
+                    continue
                 collector = get_collector(source.source_type)
                 result = await collect_source(session, source, collector)
                 await _mark_done(source)
@@ -126,7 +134,8 @@ async def run_collect_batch(
                 report.failed += int(not result.ok)
             except Exception as exc:
                 report.failed += 1
-                await _abort(session, "采集", source.id, exc)
+                await _abort(session, "采集", source_id, exc)
+                rolled_back = True
 
         if not claimed.rows:
             break
@@ -154,33 +163,54 @@ async def _parse_one_batch(
     report.reclaimed += claimed.reclaimed
     report.abandoned += claimed.abandoned
 
-    groups: dict[str, list[Any]] = {}
+    groups: dict[str, list[tuple[uuid.UUID, Any]]] = {}
     for doc in claimed.rows:
         kind = extractor or default_extractor_for(doc.source_type)
-        groups.setdefault(kind, []).append(doc)
+        groups.setdefault(kind, []).append((doc.id, doc))
 
-    for kind, docs in groups.items():
-        if kind not in cache:
-            # LLM 抽取器在构造时就要读凭证，配置缺失会在这里抛
-            cache[kind] = get_extractor(kind)
-        for i in range(0, len(docs), write_batch):
-            chunk = docs[i : i + write_batch]
-            try:
-                results = await parse_batch(session, chunk, cache[kind])
-            except Exception as exc:
-                # parse_batch 内部已经把每条文档的抽取/落库异常都吞掉
-                # 并推进了各自的状态机，能漏到这里的是批级别的问题
-                # （比如批量预读查询本身失败），整个 chunk 未提交的
-                # 部分一起回滚，靠租约过期自然重试。
-                report.failed += len(chunk)
-                await _abort(session, "解析", f"{kind}#{chunk[0].id}..", exc)
-                continue
-            for result in results:
-                report.succeeded += int(result.ok)
-                report.failed += int(not result.ok)
-            for doc in chunk:
-                await _mark_done(doc)
-            await session.commit()
+    rolled_back = False
+    try:
+        for kind, entries in groups.items():
+            if kind not in cache:
+                # LLM 抽取器在构造时就要读凭证，配置缺失会在这里抛
+                cache[kind] = get_extractor(kind)
+            for i in range(0, len(entries), write_batch):
+                slice_entries = entries[i : i + write_batch]
+                chunk_ids = [doc_id for doc_id, _ in slice_entries]
+                if rolled_back:
+                    loaded = {
+                        d.id: d
+                        for d in await session.scalars(
+                            select(RawDocument).where(RawDocument.id.in_(chunk_ids))
+                        )
+                    }
+                    chunk = [loaded[doc_id] for doc_id in chunk_ids if doc_id in loaded]
+                    if not chunk:
+                        continue
+                else:
+                    chunk = [doc for _, doc in slice_entries]
+                try:
+                    results = await parse_batch(session, chunk, cache[kind])
+                except Exception as exc:
+                    # parse_batch 内部已经把每条文档的抽取/落库异常都吞掉
+                    # 并推进了各自的状态机，能漏到这里的是批级别的问题
+                    # （比如批量预读查询本身失败），整个 chunk 未提交的
+                    # 部分一起回滚，靠租约过期自然重试。
+                    report.failed += len(chunk)
+                    await _abort(session, "解析", f"{kind}#{chunk_ids[0]}..", exc)
+                    rolled_back = True
+                    continue
+                for result in results:
+                    report.succeeded += int(result.ok)
+                    report.failed += int(not result.ok)
+                for doc in chunk:
+                    await _mark_done(doc)
+                await session.commit()
+    finally:
+        for ext in cache.values():
+            aclose = getattr(ext, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
     return report
 
@@ -267,8 +297,16 @@ async def _verify_one_batch(
     report.abandoned = claimed.abandoned
 
     pending = 0
-    for resource in claimed.rows:
+    resource_ids = [r.id for r in claimed.rows]
+    by_id = {r.id: r for r in claimed.rows}
+    rolled_back = False
+    for resource_id in resource_ids:
         try:
+            resource = (
+                await session.get(Resource, resource_id) if rolled_back else by_id[resource_id]
+            )
+            if resource is None:
+                continue
             if resource.provider not in probes:
                 probes[resource.provider] = get_probe(resource.provider)
             result = await check_resource(
@@ -278,7 +316,7 @@ async def _verify_one_batch(
                 limiter,
                 # 领取时状态已被改成 checking，那只是占位。不把领取前的结论
                 # 传进去，"连续两次失效就停止复查"永远算不出来。
-                prior_status=claimed.priors.get(resource.id),
+                prior_status=claimed.priors.get(resource_id),
             )
             # error / rate_limited 不是关于链接的结论，是"没探出来"，算失败。
             inconclusive = result.status in {CheckStatus.ERROR, CheckStatus.RATE_LIMITED}
@@ -288,7 +326,8 @@ async def _verify_one_batch(
             pending += 1
         except Exception as exc:
             report.failed += 1
-            await _abort(session, "校验", resource.id, exc)
+            await _abort(session, "校验", resource_id, exc)
+            rolled_back = True
             pending = 0
             continue
         if pending >= write_batch:

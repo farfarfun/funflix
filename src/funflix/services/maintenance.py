@@ -46,7 +46,7 @@ logger = getLogger("funflix")
 #: 而全量重建的生产库只有一个账号：清掉之后运维区就登不进去了，密码哈希是
 #: 单向的，`db reset` 的报告里也救不回来，只能让人重新 `funflix user create`。
 #: `db reset --help` 写的是「采集源配置保留」，顺手清掉账号属于意料之外的破坏。
-PRESERVED_TABLES = frozenset({"source", "user", "alembic_version"})
+PRESERVED_TABLES = frozenset({"source", "user", "invite_code", "alembic_version"})
 
 #: `relink_checks` 每次往返携带的行数。见那里关于 84 万次往返的说明。
 #:
@@ -517,11 +517,11 @@ async def cleanup_resources(session: AsyncSession) -> CleanupResourcesReport:
     duplicate_ids = list(duplicate_to_target)
     affected_media_ids: set = set()
     if duplicate_ids:
-        involved = set(duplicate_ids) | set(duplicate_to_target.values())
-        resources = {
-            resource.id: resource
-            for resource in await session.scalars(select(Resource).where(Resource.id.in_(involved)))
-        }
+        involved = list(set(duplicate_ids) | set(duplicate_to_target.values()))
+        resources: dict[object, Resource] = {}
+        for chunk in _chunks(involved):
+            for resource in await session.scalars(select(Resource).where(Resource.id.in_(chunk))):
+                resources[resource.id] = resource
         for source_id, target_id in duplicate_to_target.items():
             source = resources[source_id]
             target = resources[target_id]
@@ -540,15 +540,19 @@ async def cleanup_resources(session: AsyncSession) -> CleanupResourcesReport:
                 if getattr(target, field) is None:
                     setattr(target, field, getattr(source, field))
 
-        pairs = (
-            await session.execute(
-                select(
-                    media_resource.c.media_id,
-                    media_resource.c.resource_id,
-                    media_resource.c.created_at,
-                ).where(media_resource.c.resource_id.in_(involved))
+        pairs = []
+        for chunk in _chunks(involved):
+            pairs.extend(
+                (
+                    await session.execute(
+                        select(
+                            media_resource.c.media_id,
+                            media_resource.c.resource_id,
+                            media_resource.c.created_at,
+                        ).where(media_resource.c.resource_id.in_(chunk))
+                    )
+                ).all()
             )
-        ).all()
         existing_pairs = {(media_id, resource_id) for media_id, resource_id, _ in pairs}
         inserts = []
         for media_id, source_id, created_at in pairs:
@@ -560,12 +564,13 @@ async def cleanup_resources(session: AsyncSession) -> CleanupResourcesReport:
             )
             existing_pairs.add((media_id, target_id))
         affected_media_ids.update(media_id for media_id, _, _ in pairs)
-        if inserts:
-            await session.execute(media_resource.insert(), inserts)
-        await session.execute(
-            delete(media_resource).where(media_resource.c.resource_id.in_(duplicate_ids))
-        )
-        await session.execute(delete(Resource).where(Resource.id.in_(duplicate_ids)))
+        for chunk in _chunks(inserts):
+            await session.execute(media_resource.insert(), chunk)
+        for chunk in _chunks(duplicate_ids):
+            await session.execute(
+                delete(media_resource).where(media_resource.c.resource_id.in_(chunk))
+            )
+            await session.execute(delete(Resource).where(Resource.id.in_(chunk)))
         report.duplicates_merged = len(duplicate_ids)
 
     for chunk in _chunks(updates):

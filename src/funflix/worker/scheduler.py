@@ -286,6 +286,7 @@ class Worker:
         settings: Settings | None = None,
         *,
         session_factory: SessionFactory | None = None,
+        limiter: RateLimiter | None = None,
     ) -> None:
         """按配置装配限流器与租约时长。
 
@@ -293,10 +294,11 @@ class Worker:
             settings: 配置；留空取全局单例 `get_settings()`。
             session_factory: 会话工厂，每批任务调一次、用完即关；留空用
                 `base.db.session_scope`。测试靠它注入内存库。
+            limiter: 可选的共享校验限流器（例如 FastAPI 进程内共享 `app.state.verify_limiter`）。
         """
         self.settings = settings or get_settings()
         self._session_factory = session_factory or session_scope
-        self._limiter = RateLimiter(rate_per_second=self.settings.worker_verify_rate)
+        self._limiter = limiter or RateLimiter(rate_per_second=self.settings.worker_verify_rate)
         self._lease = timedelta(seconds=self.settings.worker_lease_seconds)
 
     async def startup_check(self) -> StaleSummary:
@@ -381,12 +383,16 @@ class Worker:
         logger.info("worker 已停止")
 
 
-def spawn(settings: Settings | None = None) -> tuple[asyncio.Task[None], asyncio.Event]:
+def spawn(
+    settings: Settings | None = None,
+    *,
+    limiter: RateLimiter | None = None,
+) -> tuple[asyncio.Task[None], asyncio.Event]:
     """把 worker 挂成后台任务，返回 (任务, 停止信号)。
 
     给 FastAPI 的 lifespan 用：起进程时 spawn，关进程时置位并 await。
     """
     stop = asyncio.Event()
-    worker = Worker(settings)
+    worker = Worker(settings, limiter=limiter)
     task = asyncio.create_task(worker.run_forever(stop), name="funflix-worker")
     return task, stop

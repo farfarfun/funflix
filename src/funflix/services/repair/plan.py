@@ -69,6 +69,10 @@ class MediaFacts:
     resource_count: int
     #: 所属 Work 的 `norm_key`。`None` = 这一行还没归属（迁移 B 之前的遗留）。
     work_norm_key: str | None
+    #: 实时关联存在性（`EXISTS media_resource`）。`None` 表示调用方未查（纯单测），
+    #: 此时回落到 `resource_count == 0`；数据库扫描路径必须传入真值，避免滞后的
+    #: `resource_count == 0` 误删仍有有效链接的作品。
+    has_resources: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,9 +126,12 @@ def plan_repair(facts: MediaFacts, canon: TitleCanon | None) -> RepairPlan | Non
     if looks_like_junk_title(new_title):
         return RepairPlan(kind=RepairKind.DELETE, symptom=RepairSymptom.JUNK)
 
-    if facts.resource_count == 0:
+    is_empty = (
+        not facts.has_resources if facts.has_resources is not None else facts.resource_count == 0
+    )
+    if is_empty:
         # 一条资源都没有的行对用户是死链，留着只会让搜索结果变脏。
-        # resource 侧的关联已经没了，所以删它不会丢任何链接。
+        # 以 media_resource 的真实关联为准，避免 resource_count 计数滞后导致误删。
         return RepairPlan(kind=RepairKind.DELETE, symptom=RepairSymptom.EMPTY_SHELL)
 
     # 类型和年份在 `facts.title` 上判，**不是** `new_title` —— 两者差一次清洗，

@@ -50,6 +50,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -220,7 +221,7 @@ class _ParseProducer(BaseProducer):
             self._engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
         )
         self._extractor_cache: dict[str, Extractor] = {}
-        self._buffer: list[dict[str, Any]] = []
+        self._buffer: deque[dict[str, Any]] = deque()
         self._last_ts: Any = None
         # 全零 UUID 当"比任何真实 UUIDv7 都小"的哨兵，跟旧版用 0 当起始整数游标同理。
         self._last_id: uuid.UUID = uuid.UUID(int=0)
@@ -268,7 +269,7 @@ class _ParseProducer(BaseProducer):
             self._aio_loop.run_until_complete(self._fetch_page())
         if not self._buffer:
             raise StopIteration
-        return self._buffer.pop(0)
+        return self._buffer.popleft()
 
     async def _fetch_page(self) -> None:
         fetch_n = self.batch_size
@@ -340,7 +341,12 @@ class _ParseProcessor(BaseProcessor):
         self._extractor_cache: dict[str, Extractor] = {}
 
     def on_stop(self) -> None:
-        """关闭本线程专属的事件循环。"""
+        """关闭抽取器底层连接池并关闭本线程专属的事件循环。"""
+        for extractor in self._extractor_cache.values():
+            aclose = getattr(extractor, "aclose", None)
+            if aclose is not None:
+                self._aio_loop.run_until_complete(aclose())
+        self._extractor_cache.clear()
         self._aio_loop.close()
 
     def _extractor_for(self, kind: str) -> Extractor:

@@ -493,6 +493,7 @@ async def check_resource(
             CLI 直接校验单条资源时不传，此时用资源当前状态即可。
     """
     before = resource.check_status
+    owns_probe = probe is None
     probe = probe or get_probe(resource.provider)
 
     if probe is None:
@@ -505,36 +506,44 @@ async def check_resource(
             detail=f"没有 {resource.provider.value} 的探针",
         )
 
-    if limiter is not None and limiter.intervals.is_circuit_open(resource.provider):
-        remaining = limiter.intervals.circuit_remaining(resource.provider)
-        outcome = CheckOutcome(
-            status=CheckStatus.RATE_LIMITED,
-            detail=f"{resource.provider.value} 熔断冷却中（剩余约 {remaining:.0f}s），跳过本次探测",
+    try:
+        if limiter is not None and limiter.intervals.is_circuit_open(resource.provider):
+            remaining = limiter.intervals.circuit_remaining(resource.provider)
+            outcome = CheckOutcome(
+                status=CheckStatus.RATE_LIMITED,
+                detail=(
+                    f"{resource.provider.value} 熔断冷却中（剩余约 {remaining:.0f}s），跳过本次探测"
+                ),
+            )
+            return await persist_check_outcome(
+                session, resource, outcome, probe_name=probe.name, prior_status=prior_status
+            )
+
+        if limiter is not None:
+            await limiter.acquire(resource.provider)
+
+        ref = LinkRef(
+            provider=resource.provider,
+            share_id=resource.share_id,
+            url=resource.url,
+            passcode=resource.passcode,
         )
+        outcome = await probe.check(ref)
+
+        if limiter is not None:
+            if outcome.status is CheckStatus.RATE_LIMITED:
+                limiter.intervals.on_rate_limited(resource.provider)
+            elif outcome.is_conclusive:
+                limiter.intervals.on_conclusive(resource.provider)
+
         return await persist_check_outcome(
             session, resource, outcome, probe_name=probe.name, prior_status=prior_status
         )
-
-    if limiter is not None:
-        await limiter.acquire(resource.provider)
-
-    ref = LinkRef(
-        provider=resource.provider,
-        share_id=resource.share_id,
-        url=resource.url,
-        passcode=resource.passcode,
-    )
-    outcome = await probe.check(ref)
-
-    if limiter is not None:
-        if outcome.status is CheckStatus.RATE_LIMITED:
-            limiter.intervals.on_rate_limited(resource.provider)
-        elif outcome.is_conclusive:
-            limiter.intervals.on_conclusive(resource.provider)
-
-    return await persist_check_outcome(
-        session, resource, outcome, probe_name=probe.name, prior_status=prior_status
-    )
+    finally:
+        if owns_probe:
+            aclose = getattr(probe, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
 
 async def persist_check_outcome(
@@ -544,6 +553,7 @@ async def persist_check_outcome(
     *,
     probe_name: str,
     prior_status: CheckStatus | None = None,
+    refresh_counters: bool = True,
 ) -> VerifyReport:
     """把已经探测出的结论落库，见 `check_resource` 的 `prior_status` 说明。
 
@@ -603,7 +613,10 @@ async def persist_check_outcome(
     # 比较基准用 baseline 而不是 before：worker 领取时 before 已经是 checking
     # 占位，拿它比会让「原本 valid、这次判定失效」算成「没变化」而跳过重算，
     # 计数就永远停在旧值 —— 恰恰是最需要更新的那种情况。
-    if (outcome.status is CheckStatus.VALID) != (baseline is CheckStatus.VALID):
+    if refresh_counters and (
+        baseline is CheckStatus.CHECKING
+        or (outcome.status is CheckStatus.VALID) != (baseline is CheckStatus.VALID)
+    ):
         await session.flush()
         await refresh_for_resource(session, resource.id)
 

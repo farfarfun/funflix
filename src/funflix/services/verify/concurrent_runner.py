@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -59,7 +60,8 @@ from funflix.base.config import Settings, get_settings
 from funflix.base.db import create_engine
 from funflix.base.dbconflict import retry_on_write_conflict
 from funflix.base.enums import CHECKABLE_PROVIDERS, CheckStatus, Provider
-from funflix.models import Resource, utcnow
+from funflix.models import Resource, media_resource, utcnow
+from funflix.services.counters import refresh_counters_for_media
 from funflix.services.extract.runner import keyset_after
 from funflix.services.verify.base import CheckOutcome, LinkProbe, LinkRef
 from funflix.services.verify.registry import get_probe
@@ -177,7 +179,7 @@ class _VerifyProducer(BaseProducer):
         # 吐出来的序列都不一样 —— 这条流水线一轮跑 80 分钟，不可复现等于查不动。
         self._order = sorted(CHECKABLE_PROVIDERS, key=lambda p: p.value)
         self._turn = 0
-        self._buffers: dict[Provider, list[dict[str, Any]]] = {p: [] for p in self._order}
+        self._buffers: dict[Provider, deque[dict[str, Any]]] = {p: deque() for p in self._order}
         self._last_ts: dict[Provider, Any] = {p: None for p in self._order}
         # 全零 UUID 当"比任何真实 UUIDv7 都小"的哨兵，理由同
         # `services/extract/concurrent_runner.py::_ParseProducer.on_start`。
@@ -239,13 +241,20 @@ class _VerifyProducer(BaseProducer):
         if self._remaining_limit is not None and self._remaining_limit <= 0:
             raise StopIteration
 
-        # 最多转一圈：中途遇到的空网盘就地摘掉，转满一圈说明全空了。
+        # 最多转一圈：中途遇到的空网盘就地摘掉，处于熔断冷却中的网盘跳过让位给健康网盘，
+        # 避免单个网盘触发 60s 熔断把整条校验流水线和 stop() 全部阻塞。
+        has_circuit_open_work = False
         for _ in range(len(self._order)):
             provider = self._current_provider()
             if not self._buffers[provider] and not self._exhausted[provider]:
                 self._aio_loop.run_until_complete(self._fetch_page(provider))
             if not self._buffers[provider]:
                 # 这个网盘没活了，把名额让给下一个 —— 不占轮转的位置。
+                self._advance()
+                continue
+
+            if self.rate_limiter.intervals.is_circuit_open(provider):
+                has_circuit_open_work = True
                 self._advance()
                 continue
 
@@ -265,7 +274,15 @@ class _VerifyProducer(BaseProducer):
             self._advance()
             if self._remaining_limit is not None:
                 self._remaining_limit -= 1
-            return self._buffers[provider].pop(0)
+            return self._buffers[provider].popleft()
+
+        if has_circuit_open_work:
+            # 所有仍有待校验资源的网盘都在熔断冷却中：短睡后返回 SKIP，保持对 stop() 与
+            # max_seconds 的及时响应，等任一网盘冷却结束再继续。
+            if self._deadline is not None and time.monotonic() + _IDLE_SLEEP >= self._deadline:
+                raise StopIteration
+            time.sleep(_IDLE_SLEEP)
+            return SKIP
 
         raise StopIteration
 
@@ -496,16 +513,40 @@ class _VerifyConsumer(BaseBatchConsumer):
                 )
                 rows_by_id = {r.id: r for r in rows}
 
+                changed_resource_ids: list[uuid.UUID] = []
                 for it in items:
                     resource = rows_by_id.get(it["resource_id"])
                     if resource is None:
                         # 落库前资源被删了（人工干预），跳过，不阻塞整批。
                         continue
+                    before_status = resource.check_status
+                    outcome = it["outcome"]
+                    if before_status is CheckStatus.CHECKING or (
+                        outcome.status is CheckStatus.VALID
+                    ) != (before_status is CheckStatus.VALID):
+                        changed_resource_ids.append(resource.id)
                     reports.append(
                         await persist_check_outcome(
-                            session, resource, it["outcome"], probe_name=it["probe_name"]
+                            session,
+                            resource,
+                            outcome,
+                            probe_name=it["probe_name"],
+                            refresh_counters=False,
                         )
                     )
+                if changed_resource_ids:
+                    # 整批统一 flush 一次 + 单条 IN 反查受影响 media_id + 一次性重算计数，
+                    # 把每条资源 ~7 次往返折叠成整批固定 O(1) 次往返。
+                    await session.flush()
+                    media_ids = list(
+                        await session.scalars(
+                            select(media_resource.c.media_id)
+                            .where(media_resource.c.resource_id.in_(changed_resource_ids))
+                            .distinct()
+                        )
+                    )
+                    if media_ids:
+                        await refresh_counters_for_media(session, media_ids)
                 await session.commit()
             except Exception:
                 await session.rollback()

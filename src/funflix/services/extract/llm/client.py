@@ -149,6 +149,14 @@ class OpenAICompatClient:
             )
         return self._client
 
+    async def aclose(self) -> None:
+        """关闭底层 AsyncOpenAI 客户端及其 httpx 连接池。"""
+        if self._client is not None:
+            close_fn = getattr(self._client, "close", None) or getattr(self._client, "aclose", None)
+            if close_fn is not None:
+                await close_fn()
+            self._client = None
+
     async def extract(self, system: str, user: str) -> LLMResult:
         """请求一次 chat completion，并解析工具参数。
 
