@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from funflix.base.enums import SourceType
 
@@ -34,12 +34,19 @@ class SourceUpdate(BaseModel):
     否则已采集的历史会挂在一个指向别处的源上。
     """
 
-    title: str | None = None
+    title: str | None = Field(default=None, max_length=255)
     enabled: bool | None = None
     fetch_interval_seconds: int | None = Field(default=None, ge=30, le=86400)
     max_pages_per_fetch: int | None = Field(default=None, ge=1, le=50)
     #: 手工回拨水位即可重采历史
-    cursor_message_id: str | None = None
+    cursor_message_id: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _reject_null_non_nullable(self) -> SourceUpdate:
+        for field in ("enabled", "fetch_interval_seconds", "max_pages_per_fetch"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} 不能为空")
+        return self
 
 
 class SourceOut(BaseModel):

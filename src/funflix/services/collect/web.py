@@ -210,7 +210,10 @@ def _title(value: str) -> str:
 
 def _bencode_string(payload: bytes, start: int) -> tuple[bytes, int]:
     colon = payload.index(b":", start)
-    length = int(payload[start:colon])
+    prefix = payload[start:colon]
+    if not prefix or not prefix.isdigit():
+        raise ValueError("无效的 bencode 字符串长度")
+    length = int(prefix)
     end = colon + 1 + length
     if end > len(payload):
         raise ValueError("截断的 bencode 字符串")
@@ -226,7 +229,10 @@ def _bencode_end(payload: bytes, start: int) -> int:
     if token in {b"d", b"l"}:
         position = start + 1
         while payload[position : position + 1] != b"e":
-            position = _bencode_end(payload, position)
+            next_pos = _bencode_end(payload, position)
+            if next_pos <= position:
+                raise ValueError("bencode 解析未推进")
+            position = next_pos
         return position + 1
     raise ValueError("无效的 bencode 数据")
 
@@ -237,9 +243,13 @@ def _torrent_magnet(payload: bytes, name: str) -> str | None:
     try:
         position = 1
         while payload[position : position + 1] != b"e":
-            key, position = _bencode_string(payload, position)
-            value_start = position
-            position = _bencode_end(payload, position)
+            key, next_pos = _bencode_string(payload, position)
+            if next_pos <= position:
+                return None
+            value_start = next_pos
+            position = _bencode_end(payload, value_start)
+            if position <= value_start:
+                return None
             if key == b"info":
                 digest = hashlib.sha1(payload[value_start:position]).hexdigest()  # noqa: S324
                 return f"magnet:?xt=urn:btih:{digest}&dn={quote(name)}"

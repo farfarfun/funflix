@@ -186,7 +186,10 @@ def parse_feed(payload: bytes | str) -> tuple[list[CollectedMessage], str | None
 
 def _canonical_url(url: str) -> str | None:
     candidate = url.strip()
-    parts = urlsplit(candidate)
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return None
     if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
         return None
     clean, _fragment = urldefrag(urlunsplit(parts))
@@ -241,7 +244,11 @@ class RSSCollector(SupportsProgress):
             or re.search(r"(?:^|&)page=rss(?:&|$)", query) is not None
             or re.search(r"(?:^|&)(?:format|output)=atom(?:&|$)", query) is not None
         )
-        return candidate if looks_like_feed else None
+        if not looks_like_feed:
+            return None
+        if len(candidate) <= 128:
+            return candidate
+        return "sha256:" + hashlib.sha256(candidate.encode()).hexdigest()
 
     async def fetch(self, source: Source) -> FetchResult:
         """拉取 feed 全量内容，过滤出尚未见过的条目作为本轮新消息。

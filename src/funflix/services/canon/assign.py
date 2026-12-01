@@ -74,17 +74,22 @@ class AssignStats:
 async def _occupants(
     session: AsyncSession, identities: list[Identity]
 ) -> dict[Identity, uuid.UUID]:
-    """查这些身份上现在坐着谁。一次 tuple IN 查完整批。"""
+    """查这些身份上现在坐着谁。分块 tuple IN 避免触发 asyncpg 参数上限。"""
     if not identities:
         return {}
-    rows = (
-        await session.execute(
-            select(Media.id, Media.work_id, Media.season).where(
-                tuple_(Media.work_id, Media.season).in_(identities)
+    out: dict[Identity, uuid.UUID] = {}
+    for start in range(0, len(identities), 250):
+        chunk = identities[start : start + 250]
+        rows = (
+            await session.execute(
+                select(Media.id, Media.work_id, Media.season).where(
+                    tuple_(Media.work_id, Media.season).in_(chunk)
+                )
             )
-        )
-    ).all()
-    return {(work_id, season): media_id for media_id, work_id, season in rows}
+        ).all()
+        for media_id, work_id, season in rows:
+            out[(work_id, season)] = media_id
+    return out
 
 
 async def _pass(
@@ -183,9 +188,12 @@ async def assign_identities(
     # 过滤 NULL —— 迁移 B 之前 `work_id` 还是可空的，第一次 `canon rebuild` 时
     # **每一行**的旧归属都是 NULL（那正是这一步要回填的东西）。放进去的话收尾
     # `sorted(touched_works)` 会拿 None 和 UUID 比大小，直接 TypeError。
-    for work_id in await session.scalars(select(Media.work_id).where(Media.id.in_(list(targets)))):
-        if work_id is not None:
-            stats.touched_works.add(work_id)
+    target_ids = list(targets)
+    for start in range(0, len(target_ids), 500):
+        chunk = target_ids[start : start + 500]
+        for work_id in await session.scalars(select(Media.work_id).where(Media.id.in_(chunk))):
+            if work_id is not None:
+                stats.touched_works.add(work_id)
 
     titles = extra_titles or {}
     remaining = targets

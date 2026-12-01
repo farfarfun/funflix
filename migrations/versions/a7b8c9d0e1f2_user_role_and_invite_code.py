@@ -104,19 +104,26 @@ def _seed_default_guest() -> None:
         return
 
     now = utcnow()
+    user_table = sa.table(
+        "user",
+        sa.column("id", sa.Uuid(as_uuid=True)),
+        sa.column("username", sa.String()),
+        sa.column("password_hash", sa.String()),
+        sa.column("role", sa.String()),
+        sa.column("is_active", sa.Boolean()),
+        sa.column("created_at", sa.DateTime(timezone=True)),
+        sa.column("updated_at", sa.DateTime(timezone=True)),
+    )
     bind.execute(
-        sa.text(
-            'INSERT INTO "user" (id, username, password_hash, role, is_active,'
-            " created_at, updated_at)"
-            " VALUES (:id, :name, :pwd, 'guest', :active, :now, :now)"
-        ),
-        {
-            "id": uuid7(),
-            "name": DEFAULT_GUEST_USERNAME,
-            "pwd": hash_password(DEFAULT_GUEST_PASSWORD),
-            "active": True,
-            "now": now,
-        },
+        user_table.insert().values(
+            id=uuid7(),
+            username=DEFAULT_GUEST_USERNAME,
+            password_hash=hash_password(DEFAULT_GUEST_PASSWORD),
+            role="guest",
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        )
     )
 
 

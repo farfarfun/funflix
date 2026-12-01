@@ -33,11 +33,11 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from sqlalchemy import select, tuple_, update
+from sqlalchemy import exists, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from funflix.base.enums import MediaType
-from funflix.models import Media, Work
+from funflix.models import Media, Work, media_resource
 from funflix.models.base import utcnow
 from funflix.models.canon import TitleCanon
 from funflix.models.repair import RepairKind, RepairState, RepairTask
@@ -91,6 +91,9 @@ async def _load_page(
     用 outer join —— 迁移 B 之前 `media.work_id` 可空，生产库里 89 万行
     都还没归属。inner join 会把它们整个漏掉，而那些行恰恰是最需要修的。
     """
+    has_links = exists(
+        select(media_resource.c.resource_id).where(media_resource.c.media_id == Media.id)
+    )
     query = (
         select(
             Media.id,
@@ -100,6 +103,7 @@ async def _load_page(
             Media.season,
             Media.resource_count,
             Work.norm_key,
+            has_links,
         )
         .outerjoin(Work, Media.work_id == Work.id)
         .order_by(Media.id)
@@ -118,6 +122,7 @@ async def _load_page(
                 season=row[4],
                 resource_count=row[5],
                 work_norm_key=row[6],
+                has_resources=bool(row[7]),
             ),
         )
         for row in rows

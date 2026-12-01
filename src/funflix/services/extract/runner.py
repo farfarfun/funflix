@@ -59,6 +59,9 @@ MAX_PARSE_ATTEMPTS = 5
 #: 文档一起回滚重试（不计入它们的失败次数，见 `persist_extracted`）。
 SAVEPOINT_BATCH_SIZE = 20
 
+#: 单条 Media 最多保留的别名数量，防止热门作品别名 JSON 无限膨胀。
+_MAX_MEDIA_ALIASES = 50
+
 #: 一组撞上并发写入冲突时，本轮里总共跑几次（含第一次）。
 #:
 #: 只重跑一次就够：报错的时候对面那条已经提交完了，重跑时 `_upsert_*` 会查中
@@ -481,11 +484,18 @@ async def _upsert_media(
             select(Media).where(Media.work_id == work.id, Media.season == target.season)
         )
 
+    title_capped = item.title[:500]
+    orig_capped = item.original_title[:500] if item.original_title else None
+
     if media is not None:
-        if item.title not in media.aliases and item.title != media.title:
-            media.aliases = [*media.aliases, item.title]
-        if media.original_title is None and item.original_title:
-            media.original_title = item.original_title
+        if (
+            title_capped not in media.aliases
+            and title_capped != media.title
+            and len(media.aliases) < _MAX_MEDIA_ALIASES
+        ):
+            media.aliases = [*media.aliases, title_capped]
+        if media.original_title is None and orig_capped:
+            media.original_title = orig_capped
         if media.media_type is MediaType.UNKNOWN and target.media_type is not MediaType.UNKNOWN:
             media.media_type = target.media_type
         if media.year == UNKNOWN_YEAR and target.year != UNKNOWN_YEAR:
@@ -495,12 +505,12 @@ async def _upsert_media(
     media = Media(
         work_id=work.id,
         season=target.season,
-        title=item.title,
+        title=title_capped,
         # `norm_key` 落**作品键**，不再是这一条分享自己的脏键。它已经不参与
         # 身份判定（见 `models/media.py`），留着是为了排查时能一眼看出
         # 这一季挂在哪个作品下。
-        norm_key=target.work_norm_key,
-        original_title=item.original_title,
+        norm_key=target.work_norm_key[:500],
+        original_title=orig_capped,
         media_type=target.media_type,
         year=target.year,
         aliases=[],
@@ -546,9 +556,9 @@ async def _upsert_resource(
         # 同一份分享被多处转发 —— 记热度，不重复建行
         seen_deltas[existing] = seen_deltas.get(existing, 0) + 1
         if existing.passcode is None and link.passcode:
-            existing.passcode = link.passcode
+            existing.passcode = link.passcode[:32]
         if existing.title_raw is None and item is not None:
-            existing.title_raw = item.title
+            existing.title_raw = item.title[:512]
         if existing.size_bytes is None and item is not None:
             existing.size_bytes = item.size_bytes
         return existing, False
@@ -559,11 +569,11 @@ async def _upsert_resource(
         provider=link.provider,
         share_id=link.share_id,
         url=link.url,
-        passcode=link.passcode,
-        title_raw=item.title if item else None,
+        passcode=link.passcode[:32] if link.passcode else None,
+        title_raw=item.title[:512] if item else None,
         # quality 非空列，未归属的链接要给默认值而不是 None
         quality=item.quality if item else Quality.UNKNOWN,
-        episode_info=item.episode_info if item else None,
+        episode_info=item.episode_info[:64] if item and item.episode_info else None,
         size_bytes=item.size_bytes if item else None,
         check_status=CheckStatus.UNCHECKED if checkable else CheckStatus.UNSUPPORTED,
         next_check_at=now if checkable else None,
@@ -1088,13 +1098,16 @@ async def persist_extracted(
         # 得先留一份原样，不然重试过的那一组计数会翻倍。
         snapshot = {doc.id: copy.copy(reports[doc.id]) for doc in chunk}
         for attempt in range(CHUNK_CONFLICT_ATTEMPTS):
+            # 首次走批量预读缓存；若撞上并发写入冲突，重跑时绕开旧快照直接查库
+            # （`cache=None`），否则旧缓存里没有对方刚提交的新行，第二次必然再次撞车。
+            chunk_cache = cache if attempt == 0 else None
             conflicted = await _persist_chunk(
                 session,
                 chunk,
                 outcomes,
                 cached_doc_ids,
                 extractor,
-                cache,
+                chunk_cache,
                 reports,
                 now,
                 all_touched,
@@ -1301,12 +1314,23 @@ async def parse_batch(
     )
 
     outcomes: dict[uuid.UUID, ExtractionOutcome] = {}
+    extraction_errors: dict[uuid.UUID, str] = {}
     for doc in docs:
         cached = cached_by_doc.get(doc.id)
-        outcomes[doc.id] = (
-            extractor.rehydrate(cached.output, doc.content)
-            if cached is not None
-            else await extractor.extract(doc.content)
-        )
+        try:
+            outcomes[doc.id] = (
+                extractor.rehydrate(cached.output, doc.content)
+                if cached is not None
+                else await extractor.extract(doc.content)
+            )
+        except Exception as exc:
+            extraction_errors[doc.id] = f"{type(exc).__name__}: {exc}"
 
-    return await persist_extracted(session, docs, outcomes, set(cached_by_doc), extractor)
+    return await persist_extracted(
+        session,
+        docs,
+        outcomes,
+        set(cached_by_doc),
+        extractor,
+        extraction_errors=extraction_errors,
+    )

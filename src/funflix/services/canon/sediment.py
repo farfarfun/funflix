@@ -138,14 +138,18 @@ async def settle_known_works(
     if not known:
         return report, set()
 
-    rows = list(
-        await session.scalars(
-            select(TitleCanon).where(
-                TitleCanon.status != CanonState.DECIDED,
-                TitleCanon.norm_key.in_(list(known)),
+    known_keys = list(known)
+    rows: list[TitleCanon] = []
+    for start in range(0, len(known_keys), 500):
+        chunk = known_keys[start : start + 500]
+        rows.extend(
+            await session.scalars(
+                select(TitleCanon).where(
+                    TitleCanon.status != CanonState.DECIDED,
+                    TitleCanon.norm_key.in_(chunk),
+                )
             )
         )
-    )
     # 兜底：模型给出的规范名万一洗完是垃圾，别让它变成一个吸收脏数据的黑洞
     # （同 `lookup.resolve_target` 对坏裁决行的处理）。
     rows = [row for row in rows if not looks_like_junk_title(known[row.norm_key].work_title)]

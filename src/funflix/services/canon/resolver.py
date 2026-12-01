@@ -801,6 +801,7 @@ async def resolve_canon(
     pacer = _Pacer(call_interval)
 
     if pending:
+        owns_resolve_client = client is None
         resolve_client = client or OpenAICompatClient(
             tool_schema=prompts.TOOL_SCHEMA, tool_name=prompts.TOOL_NAME
         )
@@ -809,7 +810,13 @@ async def resolve_canon(
             async with gate:
                 return await _resolve_block(resolve_client, entries, report, pacer)
 
-        results = await asyncio.gather(*(run(entries) for _, entries in pending))
+        try:
+            results = await asyncio.gather(*(run(entries) for _, entries in pending))
+        finally:
+            if owns_resolve_client:
+                aclose = getattr(resolve_client, "aclose", None)
+                if aclose is not None:
+                    await aclose()
 
         # 落库在**所有**调用做完之后一次性做：`_persist` 要 commit，而 commit 会
         # 把 `_scan_blocks` 那个流式游标连根拔掉 —— 那个游标此刻已经消费完了，
@@ -827,31 +834,24 @@ async def resolve_canon(
         report.singles_sent = sum(len(pack) for pack in packs)
 
     if packs:
+        owns_classify_client = client is None
         classify_client = client or OpenAICompatClient(
             tool_schema=prompts.CLASSIFY_TOOL_SCHEMA, tool_name=prompts.CLASSIFY_TOOL_NAME
         )
 
-        # 这一阶段**边调边落**，不像阶段 1 那样等 gather 全完才落库。理由是时间：
-        # 一包一次调用要一分多钟，`classify_limit` 一上去这一步就是整轮里最长的
-        # 一截（200 包跑了 57 分钟），而 job 的 `timeout-minutes` 是硬墙。攒到
-        # 最后一次性落库的话，到点被砍就是一小时的调用全白烧，而且下一轮还得
-        # 重新买一遍。改成每攒够 `PERSIST_CHUNK_SIZE` 条就提交一段之后，被砍
-        # 最多只丢最后那不到一段。
-        #
-        # 并发调用和落库共用这一个 session，而异步 session 不是并发安全的 ——
-        # 所以落库只在下面这一个 `persist_landed` 任务里做，调用任务只往队列里
-        # 丢结果，谁都不碰 session。
         landed: asyncio.Queue[list[CanonDecision] | None] = asyncio.Queue()
+        persister_failed = asyncio.Event()
 
         async def classify(pack: list[CanonEntry]) -> None:
             decisions: list[CanonDecision] = []
             try:
                 async with gate:
+                    if persister_failed.is_set():
+                        return
                     decisions = await _classify_pack(classify_client, pack, report, pacer)
             finally:
-                # 放在 finally 里：这一包抛了异常也得让落库任务收到一条，
-                # 不然它会一直等在队列上。
-                await landed.put(decisions)
+                if not persister_failed.is_set():
+                    await landed.put(decisions)
 
         async def persist_landed() -> None:
             buffered: list[CanonDecision] = []
@@ -868,21 +868,31 @@ async def resolve_canon(
                 if on_progress is not None:
                     on_progress(report.decided + report.classified)
 
-            while True:
-                item = await landed.get()
-                if item is None:
-                    break
-                buffered.extend(item)
-                if len(buffered) >= PERSIST_CHUNK_SIZE:
-                    await flush()
-            await flush()
+            try:
+                while True:
+                    item = await landed.get()
+                    if item is None:
+                        break
+                    buffered.extend(item)
+                    if len(buffered) >= PERSIST_CHUNK_SIZE:
+                        await flush()
+                await flush()
+            except Exception:
+                persister_failed.set()
+                raise
 
         persister = asyncio.create_task(persist_landed())
         try:
             await asyncio.gather(*(classify(pack) for pack in packs))
         finally:
-            # 收工信号也放 finally：上面抛了异常，已经调回来的那些结果仍然该落库。
-            await landed.put(None)
-            await persister
+            if not persister.done():
+                await landed.put(None)
+            try:
+                await persister
+            finally:
+                if owns_classify_client:
+                    aclose = getattr(classify_client, "aclose", None)
+                    if aclose is not None:
+                        await aclose()
 
     return report

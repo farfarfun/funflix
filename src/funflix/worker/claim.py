@@ -248,8 +248,9 @@ async def claim_resources(
         conditions.append(
             or_(
                 Resource.next_check_at <= now,
-                # 刚落库、还没排过复查时间的
-                Resource.next_check_at.is_(None) & (Resource.check_status == CheckStatus.UNCHECKED),
+                # 刚落库、还没排过复查时间的，以及崩溃遗留在 checking 且 next_check_at 为空的
+                Resource.next_check_at.is_(None)
+                & Resource.check_status.in_((CheckStatus.UNCHECKED, CheckStatus.CHECKING)),
             )
         )
     if provider is not None:

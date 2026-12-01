@@ -33,8 +33,16 @@ app.add_typer(invite_app, name="invite")
 
 
 def _run[T](factory: Callable[[], Awaitable[T]]) -> T:
-    """跑一个协程。每条命令都是一次性进程，不需要复用事件循环。"""
-    return asyncio.run(factory())
+    """跑一个协程；退出前释放异步引擎，避免交互式菜单多次调用撞上已关闭的事件循环。"""
+    from funflix.base.db import dispose_engine
+
+    async def _runner() -> T:
+        try:
+            return await factory()
+        finally:
+            await dispose_engine()
+
+    return asyncio.run(_runner())
 
 
 def _fail(message: str) -> NoReturn:

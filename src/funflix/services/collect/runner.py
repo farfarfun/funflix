@@ -141,7 +141,7 @@ async def collect_source(
         report.truncated = result.truncated
 
         if result.title and not source.title:
-            source.title = result.title
+            source.title = result.title[:255]
 
         if result.state:
             # 采集器自定义水位（如文档版本号）。合并而非覆盖，
@@ -273,7 +273,7 @@ async def _ingest_messages(
             content=message.text,
             source_id=source.id,
             source_type=source.source_type,
-            source_name=source.title or source.identifier,
+            source_name=(source.title or source.identifier)[:128],
             source_url=message.url,
             source_msg_id=message.message_id,
             published_at=message.published_at,

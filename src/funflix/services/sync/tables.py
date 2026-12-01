@@ -35,6 +35,7 @@ JOB_TABLES: dict[str, tuple[str, ...]] = {
         "tag",
         "media_resource",
         "media_tag",
+        "title_canon",
     ),
     "verify": ("resource", "link_check", "media", "media_resource"),
 }

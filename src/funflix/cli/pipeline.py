@@ -136,7 +136,9 @@ def status(
 
 @app.command()
 def run(
-    extractor: Annotated[str, typer.Option(help="抽取器：rule / sheet / llm")] = "rule",
+    extractor: Annotated[
+        str | None, typer.Option(help="强制抽取器：rule / sheet / llm；留空按源类型自动选择")
+    ] = None,
     limit: Annotated[
         int | None, typer.Option(help="最多解析多少条，默认不设上限、处理到清空为止")
     ] = None,

@@ -228,6 +228,9 @@ def _toggle_source(source_id: uuid.UUID, value: bool) -> None:
         async with session_scope() as session:
             source = await _require_source(session, source_id)
             source.enabled = value
+            if value:
+                source.consecutive_failures = 0
+                source.next_fetch_at = None
             await session.commit()
 
     _run(_do)

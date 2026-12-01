@@ -259,6 +259,8 @@ def scan_links(text: str, *, include_unknown: bool = True) -> list[ScannedLink]:
             )
         else:
             provider, share_id = identified
+            if len(share_id) > _MAX_SHARE_ID_LENGTH:
+                share_id = "sha256:" + hashlib.sha256(share_id.encode()).hexdigest()
 
         end = match.start() + len(matched_url)
         url = f"magnet:?xt=urn:btih:{share_id}" if provider is Provider.MAGNET else matched_url

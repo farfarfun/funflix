@@ -938,9 +938,12 @@ _CN_SEASON_EPISODE_RE = re.compile(
 )
 
 _SIZE_RE = re.compile(
-    r"(?<![\w.])(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>[KMGT](?:I?B)?)\b",
+    r"(?<![\w.])(?P<value>\d{1,12}(?:\.\d{1,4})?)\s*(?P<unit>[KMGT](?:I?B)?)\b",
     re.IGNORECASE,
 )
+
+#: PostgreSQL signed BIGINT 上限，超过会在入库时抛 DataError/NumericValueOutOfRange。
+_MAX_PG_BIGINT = (1 << 63) - 1
 
 #: 作品类型的判定关键词。命中越靠前的越优先。
 _MEDIA_TYPE_KEYWORDS: tuple[tuple[MediaType, tuple[str, ...]], ...] = (
@@ -1082,7 +1085,7 @@ def clean_title(raw: str) -> str:
     刻意**保留** `第N季` / `第N部` —— 它们是作品身份的一部分，
     剥掉会把《某剧 第一季》和《某剧 第二季》错并成同一部。
     """
-    text = unicodedata.normalize("NFKC", raw)
+    text = unicodedata.normalize("NFKC", raw[:4096])
     # 零宽字符与双向控制符要在最前面清掉。它们**完全不可见**，却实打实地
     # 进了归一键：生产库里 `大主宰 年番2‎` 和 `大主宰 年番2` 就是两行，
     # 肉眼看完全一样，怎么查都查不出为什么没合并。NFKC 不负责删这些。
@@ -1868,7 +1871,13 @@ def extract_size_bytes(text: str) -> int | None:
     if match is None:
         return None
     power = {"K": 1, "M": 2, "G": 3, "T": 4}[match.group("unit")[0].upper()]
-    return int(float(match.group("value")) * 1024**power)
+    try:
+        value = int(float(match.group("value")) * 1024**power)
+    except (OverflowError, ValueError):
+        return None
+    if value <= 0 or value > _MAX_PG_BIGINT:
+        return None
+    return value
 
 
 def guess_media_type(text: str, title: str | None = None) -> MediaType:

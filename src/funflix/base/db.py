@@ -62,7 +62,7 @@ def create_engine(settings: Settings | None = None) -> AsyncEngine:
         kwargs["max_overflow"] = 20
         kwargs["pool_pre_ping"] = True
         kwargs["pool_recycle"] = 1800
-        if settings.database_url.startswith("postgresql"):
+        if settings.database_url.startswith("postgresql") and "asyncpg" in settings.database_url:
             # 相似度阈值随连接下发，而不是每次查询前先 SET 一条。
             # `%` 操作符从这个 GUC 取阈值 —— 不设的话回落到 PG 默认的 0.3，
             # 只是匹配更严，不会出错。

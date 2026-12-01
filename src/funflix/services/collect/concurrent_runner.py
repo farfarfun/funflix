@@ -59,6 +59,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -87,6 +88,7 @@ from funflix.services.collect.runner import (
     CollectReport,
     _advance_cursor,
     _ingest_messages,
+    _merge_state,
 )
 from funflix.services.collect.telegram import (
     _MAX_BACKFILL_PAGES_PER_RUN,
@@ -272,7 +274,7 @@ def _apply_fetch_result(source: Source, result: FetchResult) -> None:
 def _apply_backfill_result(source: Source, result: FetchResult) -> None:
     """搬 `runner._run_backfill` 的水位/状态推进逻辑（不含落库）。"""
     if result.state:
-        source.extra = {**source.extra, **result.state}
+        source.extra = _merge_state(source.extra, result.state)
     if result.backfill_cursor is not None:
         source.backfill_cursor_id = result.backfill_cursor
     if result.backfill_done:
@@ -374,7 +376,7 @@ class _CollectProducer(BaseProducer):
         self._sessionmaker = async_sessionmaker(
             self._engine, class_=AsyncSession, expire_on_commit=False, autoflush=False
         )
-        self._buffer: list[Any] = []
+        self._buffer: deque[Any] = deque()
         self._source_offset = 0
         self._source_ids = self._aio_loop.run_until_complete(self._ordered_source_ids())
         self._exhausted = False
@@ -396,7 +398,7 @@ class _CollectProducer(BaseProducer):
                 self._aio_loop.run_until_complete(self._fetch_page())
         if not self._buffer:
             raise StopIteration
-        return self._buffer.pop(0)
+        return self._buffer.popleft()
 
     async def _ordered_source_ids(self) -> list[uuid.UUID]:
         if self.source_id is not None:

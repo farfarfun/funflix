@@ -16,7 +16,12 @@ from funflix.services.extract.base import ExtractedItem, ExtractionOutcome
 from funflix.services.extract.llm.client import LLMClient, LLMResult, build_default_client
 from funflix.services.extract.llm.prompts import PROMPT_VERSION, SYSTEM_PROMPT, build_user_message
 from funflix.services.text.linkscan import ScannedLink, scan_links
-from funflix.services.text.normalize import clean_title, extract_tags, norm_key
+from funflix.services.text.normalize import (
+    clean_title,
+    extract_tags,
+    looks_like_junk_title,
+    norm_key,
+)
 
 logger = getLogger("funflix")
 
@@ -89,7 +94,7 @@ def parse_payload(
         # 模型给的标题再过一遍确定性清洗：它对噪声的剥离并不稳定
         title = clean_title(raw_title) or raw_title
         key = norm_key(title)
-        if not title or not key:
+        if not title or not key or looks_like_junk_title(title):
             stats["empty_title_dropped"] += 1
             continue
 
@@ -173,6 +178,12 @@ class LLMExtractor:
     def name(self) -> str:
         """抽取器标识用模型名 —— 换模型即换缓存键，会重新抽取。"""
         return self._client.model
+
+    async def aclose(self) -> None:
+        """关闭底层 LLM 客户端连接池（若支持）。"""
+        aclose = getattr(self._client, "aclose", None)
+        if aclose is not None:
+            await aclose()
 
     def rehydrate(self, payload: dict[str, Any], content: str) -> ExtractionOutcome:
         """从 extraction.output 还原，不再调用模型。"""
