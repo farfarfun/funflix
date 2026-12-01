@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from funflix.base.enums import CheckStatus
@@ -100,7 +100,27 @@ async def collect_provider_stats(session: AsyncSession) -> dict[str, dict[str, i
     return resource_by_provider_check
 
 
-async def collect_stats(session: AsyncSession) -> PipelineStats:
+async def _fast_pg_table_counts(
+    session: AsyncSession, table_names: tuple[str, ...]
+) -> dict[str, int]:
+    """在 PostgreSQL 上读取大表的 `pg_class.reltuples` 估算行数（<1ms），小表回落精确 COUNT。"""
+    bind = getattr(session, "bind", None)
+    if getattr(getattr(bind, "dialect", None), "name", "") != "postgresql":
+        return {}
+    rows = (
+        await session.execute(
+            text(
+                "SELECT relname, reltuples::bigint FROM pg_class "
+                "WHERE relkind = 'r' AND relname = ANY(:names)"
+            ),
+            {"names": list(table_names)},
+        )
+    ).all()
+    # 仅当表行数超过 10,000 时采用估算值，避免小表或测试库出现 0/-1 偏差
+    return {str(name): int(est) for name, est in rows if est is not None and int(est) >= 10_000}
+
+
+async def collect_stats(session: AsyncSession, *, exact: bool = False) -> PipelineStats:
     """把整条流水线的计数聚合成一个对象。
 
     总数**从分组结果求和得来**，不再为每张表单独跑一次 `COUNT(*)`。
@@ -181,6 +201,18 @@ async def collect_stats(session: AsyncSession) -> PipelineStats:
         resource_by_provider[p] = resource_by_provider.get(p, 0) + cnt
         resource_by_check[c] = resource_by_check.get(c, 0) + cnt
 
+    fast_counts = (
+        {} if exact else await _fast_pg_table_counts(session, ("media_resource", "link_check"))
+    )
+    media_resource_total = (
+        fast_counts["media_resource"]
+        if "media_resource" in fast_counts
+        else await count(media_resource)
+    )
+    check_total = (
+        fast_counts["link_check"] if "link_check" in fast_counts else await count(LinkCheck)
+    )
+
     return PipelineStats(
         sources_total=source_row[0] or 0,
         sources_enabled=int(source_row[1] or 0),
@@ -205,8 +237,8 @@ async def collect_stats(session: AsyncSession) -> PipelineStats:
             .where(media_resource.c.resource_id == Resource.id)
             .exists(),
         ),
-        media_resource_total=await count(media_resource),
-        check_total=await count(LinkCheck),
+        media_resource_total=media_resource_total,
+        check_total=check_total,
     )
 
 
